@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -363,6 +364,28 @@ class TestSarifMcpAndTsJs(unittest.TestCase):
 
         explain_text = responses[3]["result"]["content"][0]["text"]
         self.assertIn("SUT_MOCKED", explain_text)
+
+    def test_examples_demo_script_runs_cleanly(self) -> None:
+        """``examples/demo.py`` runs end-to-end in a temporary repository."""
+        project_root = Path(__file__).resolve().parent.parent
+        demo_script = project_root / "examples" / "demo.py"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(project_root / "src")
+        proc = subprocess.run(
+            [sys.executable, str(demo_script)],
+            cwd=str(project_root),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("HOOK_BYPASS", proc.stdout)
+        self.assertIn("SWALLOWED_EXCEPTION", proc.stdout)
+        self.assertIn("TEST_WEAKENED", proc.stdout)
+        self.assertIn("ASTGATE [PASS]", proc.stdout)
 
 
 if __name__ == "__main__":

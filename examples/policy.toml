@@ -1,0 +1,3 @@
+[zones]
+critical = ["src/billing.py"]
+flexible = ["scripts/**"]

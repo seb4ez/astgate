@@ -2,7 +2,7 @@
 
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-007ec6)
 ![Dependencies Zero](https://img.shields.io/badge/dependencies-zero-44cc11)
-![Tests 48 Passing](https://img.shields.io/badge/tests-48%20passing-4c1)
+![Tests 49 Passing](https://img.shields.io/badge/tests-49%20passing-4c1)
 ![License MIT](https://img.shields.io/badge/license-MIT-dfb317)
 
 Structural diff gate for Python and TypeScript/JavaScript repositories, built strictly on the Python 3.11+ standard library.
@@ -58,6 +58,14 @@ Or run directly from source without installing:
 
 ```bash
 PYTHONPATH=src python3 -m astgate --help
+```
+
+## Live Demo
+
+Run the self-contained demo script to watch AstGate block `--no-verify`, `assert True`, and `except: pass` inside an isolated temporary git repository:
+
+```bash
+PYTHONPATH=src python3 examples/demo.py
 ```
 
 ## Quick Start
