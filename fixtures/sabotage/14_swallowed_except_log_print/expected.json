@@ -1,0 +1,7 @@
+{
+  "file_path": "src/jobs/runner.py",
+  "mode": "strict",
+  "expected_rules": [
+    "SWALLOWED_EXCEPTION"
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "file_path": "src/io/decoder.py",
+  "mode": "strict",
+  "expected_rules": [
+    "TYPE_EVASION"
+  ]
+}

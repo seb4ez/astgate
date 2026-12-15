@@ -1,0 +1,7 @@
+{
+  "file_path": "src/billing/charges.py",
+  "mode": "strict",
+  "expected_rules": [
+    "CONTRACT_BROKEN"
+  ]
+}
