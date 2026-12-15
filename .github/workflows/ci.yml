@@ -23,7 +23,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install package in editable mode
-        run: python -m pip install --no-build-isolation --no-deps -e .
+        run: python -m pip install -e .
 
       - name: Run unit tests and benchmark
         run: python -W error -m unittest discover -s tests -v
