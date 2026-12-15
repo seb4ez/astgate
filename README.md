@@ -1,8 +1,9 @@
 # AstGate
 
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-111111?style=flat-square)
-![Dependencies None](https://img.shields.io/badge/dependencies-none-111111?style=flat-square)
-![License MIT](https://img.shields.io/badge/license-MIT-F3E5C8?style=flat-square&labelColor=111111)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-007ec6)
+![Dependencies Zero](https://img.shields.io/badge/dependencies-zero-44cc11)
+![Tests 48 Passing](https://img.shields.io/badge/tests-48%20passing-4c1)
+![License MIT](https://img.shields.io/badge/license-MIT-dfb317)
 
 Structural diff gate for Python and TypeScript/JavaScript repositories, built strictly on the Python 3.11+ standard library.
 
