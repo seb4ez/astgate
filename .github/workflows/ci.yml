@@ -45,7 +45,24 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run composite GitHub Action
+      - name: Run composite GitHub Action in shadow mode on push diff
         uses: ./
         with:
-          mode: default
+          mode: shadow
+
+      - name: Run composite GitHub Action in strict mode on clean repo
+        run: |
+          mkdir -p /tmp/astgate-action-smoke/src
+          git -C /tmp/astgate-action-smoke init
+          git -C /tmp/astgate-action-smoke config user.name "CI Smoke"
+          git -C /tmp/astgate-action-smoke config user.email "ci@astgate.local"
+          printf 'def add(a: int, b: int) -> int:\n    return a + b\n' > /tmp/astgate-action-smoke/src/app.py
+          git -C /tmp/astgate-action-smoke add .
+          git -C /tmp/astgate-action-smoke commit -m "init"
+
+      - name: Verify composite GitHub Action passes on clean repo
+        uses: ./
+        with:
+          mode: strict
+          base: HEAD
+          working-directory: /tmp/astgate-action-smoke

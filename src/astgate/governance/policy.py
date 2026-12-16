@@ -158,7 +158,12 @@ def _parse_rule_severities(rules: dict[str, object]) -> tuple[tuple[str, RuleSev
                 continue
             if rule_name in _NON_DISABLEABLE_RULES and sev != "block":
                 continue
-            parsed[rule_name] = sev  # type: ignore[assignment]
+            if sev == "off":
+                parsed[rule_name] = "off"
+            elif sev == "warn":
+                parsed[rule_name] = "warn"
+            else:
+                parsed[rule_name] = "block"
 
     # Allow flat string overrides under [rules] as well as [rules.severity],
     # with [rules.severity] taking precedence when both are present.
