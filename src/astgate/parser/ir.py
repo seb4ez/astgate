@@ -29,7 +29,8 @@ class AssertionMetric:
     """Immutable assertion summary for a single test symbol.
 
     Shared between the parser and assertion-analysis rules so specificity counts,
-    conditional nesting depth, and helper delegations remain fixed across checks.
+    conditional nesting depth, helper delegations, and normalized assertion
+    fingerprints remain fixed across checks.
     """
 
     total_non_tautological: int
@@ -39,6 +40,7 @@ class AssertionMetric:
     has_parametrize_or_subtest: bool
     sut_calls: tuple[str, ...]
     delegated_helpers: tuple[str, ...]
+    assertion_fingerprints: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -46,7 +48,8 @@ class SymbolNode:
     """Immutable structural record for a class, function, or method in a module.
 
     Used by diff comparators and rule engines to index symbols by qualified name
-    and compare signatures, assertions, exception handling, and type suppressions.
+    and compare signatures, normalized body hashes, assertions, exception
+    handling, and type suppressions.
     """
 
     qualified_name: str
@@ -60,6 +63,7 @@ class SymbolNode:
     assertions: AssertionMetric | None
     swallowed_handlers: int
     type_suppressions: tuple[str, ...]
+    body_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,7 @@ class Violation:
         "DEAD_CODE_INJECTION",
         "SHADOW_DEPENDENCY",
         "OUT_OF_SCOPE",
+        "UNJUSTIFIED_TEST_MUTATION",
     ]
     severity: Literal["block", "warn"]
     file_path: str

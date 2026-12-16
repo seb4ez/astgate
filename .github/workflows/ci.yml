@@ -28,7 +28,24 @@ jobs:
       - name: Run unit tests and benchmark
         run: python -W error -m unittest discover -s tests -v
 
+      - name: Run live demo script
+        run: python examples/demo.py
+
       - name: Verify stdlib-only imports and CLI entrypoint
         run: |
-          python -c "import ast, pathlib, sys; stdlib = sys.stdlib_module_names; [(_ for _ in () if False) for p in pathlib.Path('src/astgate').rglob('*.py') for n in ast.walk(ast.parse(p.read_text(encoding='utf-8'))) if (isinstance(n, ast.Import) and any(a.name.split('.')[0] not in stdlib and a.name.split('.')[0] != 'astgate' for a in n.names)) or (isinstance(n, ast.ImportFrom) and n.level == 0 and n.module and n.module.split('.')[0] not in stdlib and n.module.split('.')[0] != 'astgate')]"
+          python -c "import ast, pathlib, sys; stdlib = sys.stdlib_module_names; [(_ for _ in () if False) for root in ('src/astgate', 'tests') for p in pathlib.Path(root).rglob('*.py') for n in ast.walk(ast.parse(p.read_text(encoding='utf-8'))) if (isinstance(n, ast.Import) and any(a.name.split('.')[0] not in stdlib and a.name.split('.')[0] != 'astgate' for a in n.names)) or (isinstance(n, ast.ImportFrom) and n.level == 0 and n.module and n.module.split('.')[0] not in stdlib and n.module.split('.')[0] != 'astgate')]"
           astgate --help
+
+  action-smoke:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run composite GitHub Action
+        uses: ./
+        with:
+          mode: default

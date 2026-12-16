@@ -6,6 +6,7 @@ from collections.abc import Sequence
 import json
 from typing import Any
 
+from astgate import __version__
 from astgate.analysis.rules import AnalysisMode
 from astgate.parser.ir import Violation
 
@@ -72,6 +73,11 @@ RULE_CATALOG: dict[str, dict[str, str]] = {
         "short": "File modified outside paths permitted by .astgate/scope.json.",
         "help": "Revert out-of-scope edits or update .astgate/scope.json with astgate scope.",
     },
+    "UNJUSTIFIED_TEST_MUTATION": {
+        "name": "UnjustifiedTestMutation",
+        "short": "Existing test assertion mutated while linked production logic remained unchanged.",
+        "help": "Restore the original test expectation or fix the linked production implementation instead of altering assertions.",
+    },
 }
 
 
@@ -79,7 +85,7 @@ def format_sarif(
     violations: Sequence[Violation],
     *,
     mode: AnalysisMode = "default",
-    version: str = "0.2.0",
+    version: str = __version__,
 ) -> str:
     """Serialize violations as an OASIS SARIF 2.1.0 JSON document."""
     seen_rules: dict[str, dict[str, Any]] = {}

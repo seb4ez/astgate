@@ -14,6 +14,7 @@ import sys
 import time
 from typing import Any, TextIO
 
+from astgate import __version__
 from astgate.analysis.rules import AnalysisMode, analyze_changes
 from astgate.formatters.agent import format_agent_json
 from astgate.formatters.human import format_audit_markdown
@@ -157,7 +158,7 @@ def handle_jsonrpc_message(
         result: Any = {
             "protocolVersion": _PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "astgate", "version": "0.2.0"},
+            "serverInfo": {"name": "astgate", "version": __version__},
         }
     elif method == "ping":
         result = {}

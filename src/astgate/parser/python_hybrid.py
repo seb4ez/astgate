@@ -78,6 +78,8 @@ _SAFE_EXTERNAL_MOCK_PREFIXES: tuple[str, ...] = (
     "shutil.",
     "tempfile.",
     "socket.",
+    "importlib.metadata.",
+    "importlib.resources.",
 )
 _SAFE_EXTERNAL_MOCK_ROOTS = frozenset(
     {
@@ -438,6 +440,59 @@ def _compute_function_signature_hash(node: FunctionLike) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _is_docstring_stmt(stmt: ast.stmt) -> bool:
+    """Return True when ``stmt`` is a standalone string-literal expression."""
+    return (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Constant)
+        and isinstance(stmt.value.value, str)
+    )
+
+
+def _dump_normalized_ast(value: object) -> str:
+    """Serialize an AST node without positional attributes, docstrings, or type comments.
+
+    Avoids ``copy.deepcopy`` on every parsed function node (which added ~95%
+    audit latency overhead across real-world repositories) while producing a
+    canonical, attribute-free structural representation.
+    """
+    if isinstance(value, ast.AST):
+        is_def = isinstance(value, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        parts: list[str] = []
+        for field_name in value._fields:
+            if field_name == "type_comment":
+                continue
+            field_val = getattr(value, field_name)
+            if (
+                is_def
+                and field_name == "body"
+                and isinstance(field_val, list)
+                and field_val
+                and _is_docstring_stmt(field_val[0])
+            ):
+                field_val = field_val[1:]
+            parts.append(f"{field_name}={_dump_normalized_ast(field_val)}")
+        return f"{type(value).__name__}({', '.join(parts)})"
+    if isinstance(value, list):
+        return "[" + ", ".join(_dump_normalized_ast(item) for item in value) + "]"
+    return repr(value)
+
+
+def compute_normalized_body_hash(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> str:
+    """Return a SHA-256 digest of a normalized function or method AST.
+
+    Walks ``node`` without mutating or deep-copying it, omitting leading
+    docstrings on outer and nested definitions, ``type_comment`` fields, and
+    line/column attributes. Comments, whitespace, blank lines, docstrings, and
+    positions do not affect the hash, while logic, operators, literals, control
+    flow, arguments/defaults, and decorators do.
+    """
+    payload = _dump_normalized_ast(node).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _compute_class_signature_hash(node: ast.ClassDef) -> str:
     """Hash a class definition's base classes and metaclass keywords."""
     bases = [ast.dump(base, include_attributes=False) for base in node.bases]
@@ -479,13 +534,27 @@ def _count_swallowed_handlers(stmts: list[ast.stmt]) -> int:
     """Count swallowed ``except`` handlers inside a symbol body.
 
     Does not descend into nested function or class definitions because nested
-    symbols track their own handlers independently.
+    symbols track their own handlers independently. ``try / except / else``
+    blocks with a non-empty ``else`` branch use the ``else`` clause for control
+    flow (validation probes) and are not treated as swallowed exceptions.
     """
     count = 0
     stack: list[ast.AST] = list(stmts)
     while stack:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Try) or (
+            hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
+        ):
+            has_else = bool(node.orelse)
+            for handler in node.handlers:
+                if not has_else and _is_swallowed_handler(handler):
+                    count += 1
+                stack.extend(handler.body)
+            stack.extend(node.body)
+            stack.extend(node.orelse)
+            stack.extend(node.finalbody)
             continue
         if isinstance(node, ast.ExceptHandler):
             if _is_swallowed_handler(node):
@@ -633,6 +702,7 @@ class _DraftSymbol:
     assertions: AssertionMetric | None
     swallowed_handlers: int
     suppressions: list[str]
+    body_hash: str = ""
 
 
 def _is_public_method(class_is_public: bool, method_name: str) -> bool:
@@ -648,6 +718,7 @@ def parse_python_module(
     source: str,
     file_path: str,
     repo_root: Path | None = None,
+    diff_sources: dict[str, str] | None = None,
 ) -> ParsedModule:
     """Parse a Python source string into a structured ``ParsedModule``.
 
@@ -670,7 +741,12 @@ def parse_python_module(
         )
 
     module_helpers, imported_helpers = (
-        build_helper_index(tree, file_path=norm_path, repo_root=repo_root)
+        build_helper_index(
+            tree,
+            file_path=norm_path,
+            repo_root=repo_root,
+            diff_sources=diff_sources,
+        )
         if test_file
         else (
             {
@@ -768,6 +844,7 @@ def parse_python_module(
                         assertions=metrics,
                         swallowed_handlers=_count_swallowed_handlers(item.body),
                         suppressions=_extract_any_suppressions(item),
+                        body_hash=compute_normalized_body_hash(item),
                     )
                 )
             elif isinstance(item, ast.ClassDef):
@@ -816,6 +893,7 @@ def parse_python_module(
                     assertions=metrics,
                     swallowed_handlers=_count_swallowed_handlers(node.body),
                     suppressions=_extract_any_suppressions(node),
+                    body_hash=compute_normalized_body_hash(node),
                 )
             )
         elif isinstance(node, ast.ClassDef):
@@ -854,6 +932,7 @@ def parse_python_module(
             assertions=draft.assertions,
             swallowed_handlers=draft.swallowed_handlers,
             type_suppressions=tuple(sorted(draft.suppressions)),
+            body_hash=draft.body_hash,
         )
 
     return ParsedModule(

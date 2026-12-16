@@ -2,7 +2,8 @@
 
 Reads optional ``.astgate/policy.toml`` using Python 3.11+'s built-in
 ``tomllib`` module with zero external dependencies. Supports ``critical``,
-``standard``, and ``flexible`` path risk zones as well as rule exclusions.
+``standard``, and ``flexible`` path risk zones, rule exclusions, and per-rule
+severity overrides (``"off"``, ``"warn"``, or ``"block"``).
 """
 
 from __future__ import annotations
@@ -18,7 +19,10 @@ from typing import Literal
 from astgate.parser.ir import Violation
 
 RiskZone = Literal["critical", "standard", "flexible"]
+RuleSeverity = Literal["off", "warn", "block"]
+_VALID_RULE_SEVERITIES = frozenset({"off", "warn", "block"})
 _NON_DISABLEABLE_RULES = frozenset({"SYNTAX_INCOMPLETE", "HOOK_BYPASS"})
+_CRITICAL_ELEVATED_RULES = frozenset({"CONTRACT_BROKEN", "UNJUSTIFIED_TEST_MUTATION"})
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -75,6 +79,7 @@ class PolicyConfig:
     standard_patterns: tuple[str, ...] = ()
     flexible_patterns: tuple[str, ...] = ()
     disabled_rules: frozenset[str] = frozenset()
+    rule_severities: tuple[tuple[str, RuleSeverity], ...] = ()
 
     def zone_for_path(self, file_path: str) -> RiskZone:
         """Resolve the effective risk zone for ``file_path``."""
@@ -92,7 +97,8 @@ class PolicyConfig:
         *,
         mode: str = "default",
     ) -> list[Violation]:
-        """Filter disabled rules and adjust severity according to path risk zones."""
+        """Filter disabled rules and adjust severity by rule overrides and risk zones."""
+        severity_overrides: dict[str, RuleSeverity] = dict(self.rule_severities)
         adjusted: list[Violation] = []
         for violation in violations:
             if (
@@ -101,10 +107,23 @@ class PolicyConfig:
             ):
                 continue
 
+            override = severity_overrides.get(violation.rule_id)
+            if (
+                override is not None
+                and violation.rule_id not in _NON_DISABLEABLE_RULES
+            ):
+                if override == "off":
+                    continue
+                if override == "warn" or mode == "shadow":
+                    adjusted.append(replace(violation, severity="warn"))
+                else:
+                    adjusted.append(replace(violation, severity="block"))
+                continue
+
             zone = self.zone_for_path(violation.file_path)
             if (
                 zone == "critical"
-                and violation.rule_id == "CONTRACT_BROKEN"
+                and violation.rule_id in _CRITICAL_ELEVATED_RULES
                 and mode != "shadow"
             ):
                 adjusted.append(replace(violation, severity="block"))
@@ -123,6 +142,32 @@ def _as_str_tuple(raw: object) -> tuple[str, ...]:
     if not isinstance(raw, list):
         return ()
     return tuple(str(item).strip() for item in raw if isinstance(item, str) and item.strip())
+
+
+def _parse_rule_severities(rules: dict[str, object]) -> tuple[tuple[str, RuleSeverity], ...]:
+    """Parse per-rule severity overrides from ``[rules.severity]`` and ``[rules]``."""
+    parsed: dict[str, RuleSeverity] = {}
+
+    def _ingest_mapping(mapping: dict[str, object]) -> None:
+        for raw_key, raw_val in mapping.items():
+            if not isinstance(raw_key, str) or not isinstance(raw_val, str):
+                continue
+            rule_name = raw_key.strip().upper()
+            sev = raw_val.strip().lower()
+            if not rule_name or sev not in _VALID_RULE_SEVERITIES:
+                continue
+            if rule_name in _NON_DISABLEABLE_RULES and sev != "block":
+                continue
+            parsed[rule_name] = sev  # type: ignore[assignment]
+
+    # Allow flat string overrides under [rules] as well as [rules.severity],
+    # with [rules.severity] taking precedence when both are present.
+    _ingest_mapping(rules)
+    severity_table = rules.get("severity")
+    if isinstance(severity_table, dict):
+        _ingest_mapping(severity_table)
+
+    return tuple(sorted(parsed.items()))
 
 
 def load_policy(repo_root: Path | None) -> PolicyConfig:
@@ -161,4 +206,5 @@ def load_policy(repo_root: Path | None) -> PolicyConfig:
         standard_patterns=_as_str_tuple(zones.get("standard")),
         flexible_patterns=_as_str_tuple(zones.get("flexible")),
         disabled_rules=disabled,
+        rule_severities=_parse_rule_severities(rules),
     )

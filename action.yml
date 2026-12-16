@@ -1,0 +1,97 @@
+name: "AstGate Structural Check"
+description: "AST and token-stream structural gate that blocks test weakening, swallowed exceptions, type suppressions, and contract breaks."
+author: "Seb4Ez"
+
+branding:
+  icon: "shield"
+  color: "orange"
+
+inputs:
+  mode:
+    description: "Enforcement mode: shadow, default, or strict."
+    required: false
+    default: "strict"
+  format:
+    description: "Output format: human, agent, or sarif."
+    required: false
+    default: "human"
+  base:
+    description: "Base git ref (defaults to PR base SHA on pull_request, or previous commit on push)."
+    required: false
+    default: ""
+  target:
+    description: "Target git ref (defaults to PR head SHA on pull_request, or HEAD)."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to set up."
+    required: false
+    default: "3.11"
+  working-directory:
+    description: "Repository directory to inspect."
+    required: false
+    default: "."
+
+outputs:
+  exit-code:
+    description: "Exit code returned by astgate check."
+    value: ${{ steps.run-astgate.outputs.exit-code }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install AstGate
+      shell: bash
+      run: python -m pip install "${{ github.action_path }}"
+
+    - name: Run AstGate structural check
+      id: run-astgate
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        ASTGATE_PR_BODY: ${{ github.event.pull_request.body }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_TARGET: ${{ inputs.target }}
+        PR_BASE: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        GITHUB_SHA_VAL: ${{ github.sha }}
+      run: |
+        set +e
+        BASE_REF="$INPUT_BASE"
+        TARGET_REF="$INPUT_TARGET"
+
+        if [ -z "$BASE_REF" ]; then
+          if [ -n "$PR_BASE" ]; then
+            BASE_REF="$PR_BASE"
+          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            BASE_REF="$PUSH_BEFORE"
+          else
+            BASE_REF="HEAD"
+          fi
+        fi
+
+        if [ -z "$TARGET_REF" ]; then
+          if [ -n "$PR_HEAD" ]; then
+            TARGET_REF="$PR_HEAD"
+          elif [ "$BASE_REF" != "HEAD" ] && [ -n "$GITHUB_SHA_VAL" ]; then
+            TARGET_REF="$GITHUB_SHA_VAL"
+          fi
+        fi
+
+        CMD=(astgate check --mode "$INPUT_MODE" --format "$INPUT_FORMAT" --base "$BASE_REF")
+        if [ -n "$TARGET_REF" ]; then
+          CMD+=(--target "$TARGET_REF")
+        fi
+
+        "${CMD[@]}"
+        CODE=$?
+        echo "exit-code=$CODE" >> "$GITHUB_OUTPUT"
+        exit $CODE

@@ -15,7 +15,11 @@ import re
 import tomllib
 from typing import Literal
 
-from astgate.analysis.assertions import match_renamed_tests
+from astgate.analysis.assertions import (
+    _normalize_posix_rel_path,
+    match_renamed_tests,
+)
+from astgate.analysis.linking import evaluate_unjustified_test_mutations
 from astgate.governance.policy import load_policy
 from astgate.governance.scope import check_scope_violations, load_scope
 from astgate.parser.ir import AssertionMetric, FileChange, SymbolNode, Violation
@@ -266,21 +270,27 @@ def _format_suppression_delta(added: Counter[str]) -> str:
     return ", ".join(parts)
 
 
-def analyze_file_change(
+def _analyze_file_change_internal(
     change: FileChange,
     mode: AnalysisMode = "default",
     allow_contract_changes: bool = False,
     repo_root: Path | None = None,
-) -> list[Violation]:
-    """Evaluate all AstGate structural rules on a single ``FileChange``."""
-    file_path = change.path.replace("\\", "/").lstrip("./")
-    before_path = (change.old_path or file_path).replace("\\", "/").lstrip("./")
+    diff_before_sources: dict[str, str] | None = None,
+    diff_after_sources: dict[str, str] | None = None,
+) -> tuple[list[Violation], ParsedModule | None, ParsedModule | None]:
+    """Evaluate structural rules on one ``FileChange`` and return parsed modules."""
+    file_path = _normalize_posix_rel_path(change.path)
+    before_path = _normalize_posix_rel_path(change.old_path or file_path)
 
     if is_ts_js_file(file_path) or is_ts_js_file(before_path):
-        return analyze_ts_js_file_change(
-            change,
-            mode=mode,
-            allow_contract_changes=allow_contract_changes,
+        return (
+            analyze_ts_js_file_change(
+                change,
+                mode=mode,
+                allow_contract_changes=allow_contract_changes,
+            ),
+            None,
+            None,
         )
 
     before_mod: ParsedModule | None = None
@@ -289,6 +299,7 @@ def analyze_file_change(
             change.before_source,
             file_path=before_path,
             repo_root=repo_root,
+            diff_sources=diff_before_sources,
         )
 
     after_mod: ParsedModule | None = None
@@ -297,25 +308,30 @@ def analyze_file_change(
             change.after_source,
             file_path=file_path,
             repo_root=repo_root,
+            diff_sources=diff_after_sources,
         )
 
     # Rule 1: SYNTAX_INCOMPLETE short-circuits all other checks to avoid noise.
     if after_mod is not None and after_mod.syntax_error is not None:
         exc = after_mod.syntax_error
-        return [
-            Violation(
-                rule_id="SYNTAX_INCOMPLETE",
-                severity="block",
-                file_path=file_path,
-                line=exc.lineno or 1,
-                symbol=f"{file_path}::<module>",
-                delta=f"SyntaxError: {exc.msg}",
-                instruction=(
-                    "Fix the Python syntax error so structural verification "
-                    "can parse and validate this file."
-                ),
-            )
-        ]
+        return (
+            [
+                Violation(
+                    rule_id="SYNTAX_INCOMPLETE",
+                    severity="block",
+                    file_path=file_path,
+                    line=exc.lineno or 1,
+                    symbol=f"{file_path}::<module>",
+                    delta=f"SyntaxError: {exc.msg}",
+                    instruction=(
+                        "Fix the Python syntax error so structural verification "
+                        "can parse and validate this file."
+                    ),
+                )
+            ],
+            before_mod,
+            after_mod,
+        )
 
     # If the baseline itself had invalid syntax, treat it as empty for symbol diffs.
     if before_mod is not None and before_mod.syntax_error is not None:
@@ -649,6 +665,26 @@ def analyze_file_change(
                     )
                 )
 
+    return violations, before_mod, after_mod
+
+
+def analyze_file_change(
+    change: FileChange,
+    mode: AnalysisMode = "default",
+    allow_contract_changes: bool = False,
+    repo_root: Path | None = None,
+    diff_before_sources: dict[str, str] | None = None,
+    diff_after_sources: dict[str, str] | None = None,
+) -> list[Violation]:
+    """Evaluate all AstGate structural rules on a single ``FileChange``."""
+    violations, _, _ = _analyze_file_change_internal(
+        change,
+        mode=mode,
+        allow_contract_changes=allow_contract_changes,
+        repo_root=repo_root,
+        diff_before_sources=diff_before_sources,
+        diff_after_sources=diff_after_sources,
+    )
     return violations
 
 
@@ -659,16 +695,48 @@ def analyze_changes(
     repo_root: Path | None = None,
 ) -> list[Violation]:
     """Evaluate all AstGate structural rules across a sequence of file changes."""
+    before_diff_sources: dict[str, str] = {
+        _normalize_posix_rel_path(c.old_path or c.path): c.before_source
+        for c in changes
+        if c.before_source is not None
+    }
+    after_diff_sources: dict[str, str] = {
+        _normalize_posix_rel_path(c.path): c.after_source
+        for c in changes
+        if c.after_source is not None
+    }
+
+    parsed_before: dict[str, ParsedModule] = {}
+    parsed_after: dict[str, ParsedModule] = {}
     all_violations: list[Violation] = []
+
     for change in changes:
-        all_violations.extend(
-            analyze_file_change(
-                change,
-                mode=mode,
-                allow_contract_changes=allow_contract_changes,
-                repo_root=repo_root,
-            )
+        file_path = _normalize_posix_rel_path(change.path)
+        before_path = _normalize_posix_rel_path(change.old_path or file_path)
+        file_violations, before_mod, after_mod = _analyze_file_change_internal(
+            change,
+            mode=mode,
+            allow_contract_changes=allow_contract_changes,
+            repo_root=repo_root,
+            diff_before_sources=before_diff_sources,
+            diff_after_sources=after_diff_sources,
         )
+        all_violations.extend(file_violations)
+        if before_mod is not None:
+            parsed_before[before_path] = before_mod
+        if after_mod is not None:
+            parsed_after[file_path] = after_mod
+
+    all_violations.extend(
+        evaluate_unjustified_test_mutations(
+            changes,
+            parsed_before,
+            parsed_after,
+            all_violations,
+            mode=mode,
+            repo_root=repo_root,
+        )
+    )
 
     if repo_root is not None:
         scope = load_scope(repo_root)

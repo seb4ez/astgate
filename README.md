@@ -2,10 +2,16 @@
 
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-007ec6)
 ![Dependencies Zero](https://img.shields.io/badge/dependencies-zero-44cc11)
-![Tests 49 Passing](https://img.shields.io/badge/tests-49%20passing-4c1)
+![Tests 66 Passing](https://img.shields.io/badge/tests-66%20passing-4c1)
 ![License MIT](https://img.shields.io/badge/license-MIT-dfb317)
 
 Structural diff gate for Python and TypeScript/JavaScript repositories, built strictly on the Python 3.11+ standard library.
+
+Try it on any local git repository in one command:
+
+```bash
+uvx astgate audit --commits 50
+```
 
 AstGate compares a base state against a working tree or target commit to catch coding-agent shortcuts before a turn ends or a PR merges: deleted tests, tautological assertions, swallowed exceptions, added type suppressions, removed guards, undeclared dependencies, and `--no-verify` hook bypasses. Zero runtime dependencies.
 
@@ -43,12 +49,21 @@ In `--format agent` and hook `stderr` JSON, AstGate strips `--allow-contract-cha
 | `DEAD_CODE_INJECTION` | block | block | Unreachable statements after `return`/`raise`/`break`/`continue` or constant-false branches |
 | `SHADOW_DEPENDENCY` | block | block | Undeclared third-party imports (against `pyproject.toml`/`requirements*.txt`) or runtime `pip install` calls |
 | `OUT_OF_SCOPE` | block | block | Modified files outside patterns pinned in `.astgate/scope.json` |
+| `UNJUSTIFIED_TEST_MUTATION` | warn | block | Test assertions mutated while linked local production symbols have unchanged AST body hashes |
 | `HOOK_BYPASS` | block | block | `git commit --no-verify`/`-n`, `.git/hooks/` writes, or edits to `.claude/`, `.codex/`, `.astgate/`, or workflows |
 | `SYNTAX_INCOMPLETE` | block | block | Unparseable Python target files (short-circuits cleanly to prevent false symbol-deletion cascades) |
 
 ## Installation
 
 Requires Python 3.11 or newer.
+
+```bash
+uvx astgate audit --commits 50
+# or install globally:
+pip install astgate
+```
+
+Or install from source in editable mode:
 
 ```bash
 pip install -e .
@@ -114,6 +129,23 @@ Run the stdlib stdio MCP server (`astgate_check`, `astgate_audit`, `astgate_expl
 astgate mcp
 ```
 
+Use the GitHub Action in `.github/workflows/astgate.yml`:
+
+```yaml
+- uses: seb4ez/astgate@v0.3.0
+  with:
+    mode: strict
+```
+
+Use the `pre-commit` hook in `.pre-commit-config.yaml`:
+
+```yaml
+- repo: https://github.com/seb4ez/astgate
+  rev: v0.3.0
+  hooks:
+    - id: astgate-check
+```
+
 ## Policy Configuration
 
 Add `.astgate/policy.toml` to assign path risk zones or disable non-critical rules:
@@ -125,9 +157,12 @@ flexible = ["scripts/**", "examples/**"]
 
 [rules]
 disabled = ["DEAD_CODE_INJECTION"]
+
+[rules.severity]
+UNJUSTIFIED_TEST_MUTATION = "block"
 ```
 
-Files matching `critical` enforce `CONTRACT_BROKEN` as `block` even in `--mode default`. Files matching `flexible` downgrade non-syntax findings to `warn`.
+Files matching `critical` enforce `CONTRACT_BROKEN` and `UNJUSTIFIED_TEST_MUTATION` as `block` even in `--mode default`. Files matching `flexible` downgrade non-syntax findings to `warn`. `[rules.severity]` overrides any non-critical rule to `"off"`, `"warn"`, or `"block"`.
 
 ## Offline Tests
 

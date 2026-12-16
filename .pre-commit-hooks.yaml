@@ -1,0 +1,7 @@
+- id: astgate-check
+  name: AstGate structural check
+  description: Block weakened tests, swallowed exceptions, type suppressions, and contract breaks.
+  entry: astgate check --mode default
+  language: python
+  types: [python]
+  pass_filenames: false

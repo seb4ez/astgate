@@ -8,7 +8,8 @@ renamed test functions across diffs using signature hashes and SUT call overlap.
 from __future__ import annotations
 
 import ast
-from pathlib import Path
+import hashlib
+from pathlib import Path, PurePosixPath
 
 from astgate.parser.ir import AssertionMetric, SymbolNode
 
@@ -131,6 +132,17 @@ def _ast_equal(left: ast.AST, right: ast.AST) -> bool:
     return ast.dump(left, include_attributes=False) == ast.dump(
         right, include_attributes=False
     )
+
+
+def _fingerprint_assertion_node(node: ast.AST) -> str:
+    """Return a deterministic SHA-256 fingerprint for an assertion AST node.
+
+    Drops positional attributes (line and column offsets) while preserving the
+    exact operators, operands, literals, and call arguments so comments or
+    formatting changes do not alter the fingerprint.
+    """
+    payload = ast.dump(node, include_attributes=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _is_none_constant(node: ast.AST) -> bool:
@@ -384,14 +396,22 @@ class _BodyMetricCollector:
         self.has_subtest: bool = False
         self.sut_calls: set[str] = set()
         self.called_helpers: list[tuple[str, int]] = []
+        self.fingerprints: list[str] = []
 
     def visit_stmts(self, stmts: list[ast.stmt], cond_depth: int) -> None:
         for stmt in stmts:
             self._visit_stmt(stmt, cond_depth)
 
-    def _record_assertion(self, level: int, cond_depth: int) -> None:
+    def _record_assertion(
+        self,
+        level: int,
+        cond_depth: int,
+        node: ast.AST | None = None,
+    ) -> None:
         if level > 0:
             self.histogram[level] = self.histogram.get(level, 0) + 1
+            if node is not None:
+                self.fingerprints.append(_fingerprint_assertion_node(node))
         if cond_depth > self.conditional_depth_max:
             self.conditional_depth_max = cond_depth
 
@@ -402,7 +422,7 @@ class _BodyMetricCollector:
 
         if isinstance(stmt, ast.Assert):
             level = classify_assert_stmt(stmt)
-            self._record_assertion(level, cond_depth)
+            self._record_assertion(level, cond_depth, stmt)
             self._scan_expr(stmt.test, cond_depth)
             if stmt.msg is not None:
                 self._scan_expr(stmt.msg, cond_depth)
@@ -476,7 +496,7 @@ class _BodyMetricCollector:
                 continue
             assert_level = classify_assertion_call(node)
             if assert_level is not None:
-                self._record_assertion(assert_level, cond_depth)
+                self._record_assertion(assert_level, cond_depth, node)
                 continue
 
             call_name = _extract_call_name(node)
@@ -505,63 +525,121 @@ def _is_within_root(candidate: Path, resolved_root: Path) -> bool:
         return False
 
 
+def _normalize_posix_rel_path(path: str) -> str:
+    """Normalize a repository-relative path to POSIX format without leading prefixes."""
+    cleaned = path.replace("\\", "/").strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _candidate_import_rel_paths(
+    file_path: str,
+    module: str | None,
+    level: int,
+) -> list[str]:
+    """Compute candidate repository-relative POSIX paths for an ``ImportFrom`` node.
+
+    Rejects relative imports that traverse above the repository root so local
+    resolution stays strictly confined to the repository boundary.
+    """
+    norm_file = _normalize_posix_rel_path(file_path)
+    base_parts = tuple(
+        part for part in PurePosixPath(norm_file).parent.parts if part and part != "."
+    )
+    candidates: list[str] = []
+
+    if level > 0:
+        ascend = level - 1
+        if ascend > len(base_parts):
+            return []
+        rel_base = base_parts[: len(base_parts) - ascend]
+        if module:
+            mod_parts = tuple(module.split("."))
+            if any(part in {"", ".", ".."} for part in mod_parts):
+                return []
+            target = (*rel_base, *mod_parts)
+            candidates.append("/".join(target) + ".py")
+            candidates.append("/".join((*target, "__init__.py")))
+        else:
+            candidates.append("/".join((*rel_base, "__init__.py")))
+        return candidates
+
+    if not module:
+        return []
+    mod_parts = tuple(module.split("."))
+    if any(part in {"", ".", ".."} for part in mod_parts):
+        return []
+
+    seen_anchors: set[tuple[str, ...]] = set()
+    for anchor in (base_parts, (), ("src",), ("tests",)):
+        if anchor in seen_anchors:
+            continue
+        seen_anchors.add(anchor)
+        target = (*anchor, *mod_parts)
+        candidates.append("/".join(target) + ".py")
+        candidates.append("/".join((*target, "__init__.py")))
+    return candidates
+
+
 def _load_imported_helpers(
     tree: ast.Module,
     file_path: str | None,
     repo_root: Path | None,
+    diff_sources: dict[str, str] | None = None,
 ) -> dict[str, FunctionLike]:
-    """Load local imported helper functions from disk for 1-hop assertion credit.
+    """Load local imported helper functions for 1-hop assertion credit.
 
-    Resolves absolute sibling/package imports (such as ``from helpers import ...``
-    or ``from tests.helpers import ...``) as well as relative imports (such as
-    ``from .helpers import ...``) within ``repo_root``. Reads local Python files
-    with explicit ``encoding="utf-8"`` and ``errors="replace"`` to avoid Windows
-    ``cp1252`` ``UnicodeDecodeError`` on Unicode comments or docstrings.
+    Resolves relative imports (such as ``from .helpers import ...``) and local
+    package imports (such as ``from helpers import ...`` or
+    ``from tests.helpers import ...``) strictly at depth 1 within the
+    repository. Checks in-memory ``diff_sources`` before falling back to
+    ``repo_root`` on disk: this prevents wrong-commit disk reads in CI git-range
+    and ``audit`` modes, avoids ``before``/``after`` cross-contamination when a
+    helper module is edited in the same diff, and supports in-memory analysis
+    when ``repo_root`` is ``None``. Disk reads use explicit ``encoding="utf-8"``
+    and ``errors="replace"`` to avoid platform decoding errors.
     """
-    if not repo_root or not file_path:
+    norm_diff_sources: dict[str, str] = (
+        {_normalize_posix_rel_path(k): v for k, v in diff_sources.items()}
+        if diff_sources
+        else {}
+    )
+    if not file_path or (repo_root is None and not norm_diff_sources):
         return {}
 
-    root_path = Path(repo_root)
-    resolved_root = root_path.resolve()
-    norm_rel = Path(file_path.replace("\\", "/"))
-    base_dir = (root_path / norm_rel).parent
+    root_path = Path(repo_root) if repo_root is not None else None
+    resolved_root = root_path.resolve() if root_path is not None else None
     imported: dict[str, FunctionLike] = {}
 
     for node in tree.body:
         if not isinstance(node, ast.ImportFrom):
             continue
 
-        candidates: list[Path] = []
-        if node.level > 0:
-            rel_base = base_dir
-            for _ in range(node.level - 1):
-                rel_base = rel_base.parent
-            if node.module:
-                parts = node.module.split(".")
-                candidates.append(rel_base.joinpath(*parts).with_suffix(".py"))
-                candidates.append(rel_base.joinpath(*parts) / "__init__.py")
-            else:
-                candidates.append(rel_base / "__init__.py")
-        elif node.module:
-            parts = node.module.split(".")
-            mod_file = Path(*parts).with_suffix(".py")
-            pkg_init = Path(*parts) / "__init__.py"
-            for anchor in (base_dir, root_path, root_path / "src", root_path / "tests"):
-                candidates.append(anchor / mod_file)
-                candidates.append(anchor / pkg_init)
-        else:
-            continue
+        candidates = _candidate_import_rel_paths(file_path, node.module, node.level)
+        helper_source: str | None = None
+        for cand_rel in candidates:
+            if cand_rel in norm_diff_sources:
+                helper_source = norm_diff_sources[cand_rel]
+                break
+            if root_path is not None and resolved_root is not None:
+                disk_candidate = root_path / cand_rel
+                if disk_candidate.is_file() and _is_within_root(
+                    disk_candidate, resolved_root
+                ):
+                    try:
+                        helper_source = disk_candidate.read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                    except OSError:
+                        helper_source = None
+                    break
 
-        target_file = next(
-            (c for c in candidates if c.is_file() and _is_within_root(c, resolved_root)),
-            None,
-        )
-        if target_file is None:
+        if helper_source is None:
             continue
         try:
-            helper_source = target_file.read_text(encoding="utf-8", errors="replace")
             helper_tree = ast.parse(helper_source)
-        except (OSError, SyntaxError):
+        except SyntaxError:
             continue
 
         top_funcs: dict[str, FunctionLike] = {
@@ -604,6 +682,7 @@ def analyze_test_function(
     histogram = dict(collector.histogram)
     cond_depth_max = collector.conditional_depth_max
     delegated: list[str] = []
+    fingerprints: list[str] = list(collector.fingerprints)
 
     resolved_module_helpers = module_helpers or {}
     resolved_class_helpers = class_helpers or {}
@@ -630,6 +709,7 @@ def analyze_test_function(
         if helper_total > 0:
             for lvl, count in helper_collector.histogram.items():
                 histogram[lvl] = histogram.get(lvl, 0) + count
+            fingerprints.extend(helper_collector.fingerprints)
             combined_depth = call_cond_depth + helper_collector.conditional_depth_max
             if combined_depth > cond_depth_max:
                 cond_depth_max = combined_depth
@@ -650,6 +730,7 @@ def analyze_test_function(
         has_parametrize_or_subtest=has_parametrize_or_subtest,
         sut_calls=tuple(sorted(collector.sut_calls)),
         delegated_helpers=tuple(delegated),
+        assertion_fingerprints=tuple(sorted(fingerprints)),
     )
 
 
@@ -657,15 +738,27 @@ def build_helper_index(
     tree: ast.Module,
     file_path: str | None = None,
     repo_root: Path | None = None,
+    diff_sources: dict[str, str] | None = None,
 ) -> tuple[dict[str, FunctionLike], dict[str, FunctionLike]]:
-    """Return ``(module_helpers, imported_helpers)`` maps for 1-hop resolution."""
+    """Return ``(module_helpers, imported_helpers)`` maps for 1-hop resolution.
+
+    When ``diff_sources`` is supplied, imported local helper modules are read
+    from the matching in-memory diff snapshot first (preventing wrong-commit
+    disk reads in CI/audit modes and ``before``/``after`` cross-contamination),
+    falling back to ``repo_root`` on disk only for untouched modules.
+    """
     module_helpers: dict[str, FunctionLike] = {
         node.name: node
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         and not node.name.startswith("test_")
     }
-    imported_helpers = _load_imported_helpers(tree, file_path, repo_root)
+    imported_helpers = _load_imported_helpers(
+        tree,
+        file_path,
+        repo_root,
+        diff_sources=diff_sources,
+    )
     return module_helpers, imported_helpers
 
 

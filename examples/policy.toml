@@ -1,3 +1,10 @@
 [zones]
-critical = ["src/billing.py"]
+critical = ["src/billing.py", "tests/test_billing.py"]
 flexible = ["scripts/**"]
+
+[rules]
+disabled = []
+
+[rules.severity]
+# Per-rule overrides accept "off", "warn", or "block".
+UNJUSTIFIED_TEST_MUTATION = "block"

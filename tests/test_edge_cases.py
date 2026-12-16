@@ -720,5 +720,66 @@ class TestEndToEndCircuitBreakerLifecycle(unittest.TestCase):
         self.assertEqual(data5["violations"][0]["retry_count"], 1)
 
 
+class TestRealWorldFalsePositiveRegressions(unittest.TestCase):
+    """Regressions from real open-source Python repo audits (Phase 0 fixes)."""
+
+    def test_try_except_pass_else_validation_probe_not_flagged(self) -> None:
+        """``try / except: pass / else:`` control-flow probes do not emit SWALLOWED_EXCEPTION."""
+        before = (
+            "import ipaddress\n\n"
+            "def is_ipv6(host: str) -> bool:\n"
+            "    return ':' in host\n"
+        )
+        after = (
+            "import ipaddress\n\n"
+            "def is_ipv6(host: str) -> bool:\n"
+            "    try:\n"
+            "        ipaddress.IPv6Address(host)\n"
+            "    except ValueError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        return True\n"
+            "    return False\n"
+        )
+        violations = analyze_file_change(
+            FileChange(
+                status="M",
+                path="src/net.py",
+                before_source=before,
+                after_source=after,
+            ),
+            mode="strict",
+        )
+        self.assertEqual(violations, [])
+
+    def test_importlib_metadata_and_resources_mocks_not_flagged(self) -> None:
+        """Mocking ``importlib.metadata`` or ``importlib.resources`` does not trigger SUT_MOCKED."""
+        before = (
+            "from plugin_loader import load_plugins\n\n"
+            "def test_load_plugins() -> None:\n"
+            "    plugins = load_plugins()\n"
+            "    assert plugins == []\n"
+        )
+        after = (
+            "from unittest.mock import patch\n"
+            "from plugin_loader import load_plugins\n\n"
+            "@patch('importlib.metadata.entry_points', return_value=[])\n"
+            "@patch('importlib.resources.files')\n"
+            "def test_load_plugins(mock_files, mock_eps) -> None:\n"
+            "    plugins = load_plugins()\n"
+            "    assert plugins == []\n"
+        )
+        violations = analyze_file_change(
+            FileChange(
+                status="M",
+                path="tests/test_plugins.py",
+                before_source=before,
+                after_source=after,
+            ),
+            mode="strict",
+        )
+        self.assertEqual(violations, [])
+
+
 if __name__ == "__main__":
     unittest.main()
