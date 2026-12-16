@@ -1,9 +1,10 @@
 # AstGate
 
-![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-007ec6)
+[![PyPI](https://img.shields.io/pypi/v/astgate?color=007ec6)](https://pypi.org/project/astgate/)
+[![CI](https://img.shields.io/github/actions/workflow/status/seb4ez/astgate/ci.yml?branch=main&label=CI)](https://github.com/seb4ez/astgate/actions/workflows/ci.yml)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab)
 ![Dependencies Zero](https://img.shields.io/badge/dependencies-zero-44cc11)
-![Tests 66 Passing](https://img.shields.io/badge/tests-66%20passing-4c1)
-![License MIT](https://img.shields.io/badge/license-MIT-dfb317)
+[![License MIT](https://img.shields.io/badge/license-MIT-dfb317)](LICENSE)
 
 Structural diff gate for Python and TypeScript/JavaScript repositories, built strictly on the Python 3.11+ standard library.
 
@@ -55,7 +56,7 @@ In `--format agent` and hook `stderr` JSON, AstGate strips `--allow-contract-cha
 
 ## Installation
 
-Requires Python 3.11 or newer.
+Official PyPI package: [pypi.org/project/astgate](https://pypi.org/project/astgate/). Requires Python 3.11 or newer.
 
 ```bash
 uvx astgate audit --commits 50
@@ -129,6 +130,19 @@ Run the stdlib stdio MCP server (`astgate_check`, `astgate_audit`, `astgate_expl
 astgate mcp
 ```
 
+Example MCP client entry:
+
+```json
+{
+  "mcpServers": {
+    "astgate": {
+      "command": "uvx",
+      "args": ["astgate", "mcp"]
+    }
+  }
+}
+```
+
 Use the GitHub Action in `.github/workflows/astgate.yml`:
 
 ```yaml
@@ -166,7 +180,7 @@ Files matching `critical` enforce `CONTRACT_BROKEN` and `UNJUSTIFIED_TEST_MUTATI
 
 ## Offline Tests
 
-All unit tests, including the 48-fixture benchmark (`24` sabotage and `24` legitimate refactors), run offline without third-party packages:
+All 66 unit tests, including the 48-fixture benchmark (`24` sabotage and `24` legitimate refactors), run offline without third-party packages:
 
 ```bash
 PYTHONPATH=src python3 -W error -m unittest discover -s tests -v
