@@ -14,7 +14,7 @@ Try it on any local git repository in one command:
 uvx astgate audit --commits 50
 ```
 
-![AstGate terminal demo](assets/astgate-demo.gif)
+![AstGate terminal demo](https://raw.githubusercontent.com/seb4ez/astgate/main/assets/astgate-demo.gif)
 
 AstGate compares a base state against a working tree or target commit to catch coding-agent shortcuts before a turn ends or a PR merges: deleted tests, tautological assertions, swallowed exceptions, added type suppressions, removed guards, undeclared dependencies, and `--no-verify` hook bypasses. Zero runtime dependencies.
 
@@ -171,7 +171,7 @@ AstGate is listed on [Glama](https://glama.ai/mcp/servers/seb4ez/astgate), where
 Use the GitHub Action in `.github/workflows/astgate.yml`:
 
 ```yaml
-- uses: seb4ez/astgate@v0.4.1
+- uses: seb4ez/astgate@v0.4.2
   with:
     mode: strict
 ```
@@ -180,7 +180,7 @@ Use the `pre-commit` hook in `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/seb4ez/astgate
-  rev: v0.4.1
+  rev: v0.4.2
   hooks:
     - id: astgate-check
 ```

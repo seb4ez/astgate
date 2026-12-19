@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.2 - 2026-12-19
+
+### Changed
+- Added MCP server `instructions`, tool `title` and read-only `annotations`, `additionalProperties: false`, parameter `description` fields, and `rule_id` enum values derived from `RULE_CATALOG` in `src/astgate/integrations/mcp_server.py`.
+- Switched `README.md` demo GIF link to an absolute `raw.githubusercontent.com` URL so it renders on both GitHub and PyPI.
+- Updated `pyproject.toml` license metadata to SPDX format (`license = "MIT"`, `license-files = ["LICENSE"]`).
+
 ## 0.4.1 - 2026-12-17
 
 ### Changed
