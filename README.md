@@ -164,6 +164,10 @@ Example MCP client entry:
 }
 ```
 
+### Glama MCP Directory
+
+AstGate is listed on [Glama](https://glama.ai/mcp/servers/seb4ez/astgate), where you can browse the server's tools, check its quality score, and test it online with [MCP Inspector](https://glama.ai/mcp/inspector).
+
 Use the GitHub Action in `.github/workflows/astgate.yml`:
 
 ```yaml
