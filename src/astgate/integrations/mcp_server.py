@@ -23,42 +23,128 @@ from astgate.git_diff import get_audit_commit_diffs, get_file_changes, get_repo_
 
 _PROTOCOL_VERSION = "2024-11-05"
 
+_SERVER_INSTRUCTIONS = (
+    "AstGate inspects git diffs in Python and TypeScript/JavaScript repositories "
+    "to detect structural shortcuts such as weakened tests, swallowed exceptions, "
+    "type suppressions, removed guards, and broken public contracts. "
+    "All tools are local and read-only. "
+    "Use astgate_check for uncommitted working-tree edits or an explicit git revision range "
+    "before finishing a change. "
+    "Use astgate_audit for a read-only retrospective summary across recent commit history. "
+    "Use astgate_explain_rule to look up remediation guidance for a specific rule ID returned by a check or audit."
+)
+
 _TOOLS: list[dict[str, Any]] = [
     {
         "name": "astgate_check",
-        "description": "Run AstGate structural checks on local working-tree changes or a git revision range.",
+        "title": "Check Git Diff",
+        "description": (
+            "Analyze uncommitted working-tree changes or a specific git revision range "
+            "(base to target) for structural violations in Python and TypeScript/JavaScript files. "
+            "Returns compact JSON containing the decision, elapsed time, and actionable violation details. "
+            "Use this to verify current edits before completing a task; use astgate_audit instead "
+            "when surveying historical commits."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "mode": {
                     "type": "string",
                     "enum": ["shadow", "default", "strict"],
                     "default": "default",
+                    "description": (
+                        "Enforcement mode: 'shadow' reports all findings as warnings, "
+                        "'default' blocks core regressions while warning on contract/linking drift, "
+                        "and 'strict' escalates all policy-active rules to blocking violations."
+                    ),
                 },
-                "base": {"type": "string", "default": "HEAD"},
-                "target": {"type": "string"},
+                "base": {
+                    "type": "string",
+                    "default": "HEAD",
+                    "description": (
+                        "Base git revision to compare from (commit SHA, branch name, or tag). "
+                        "Defaults to 'HEAD' to inspect working-tree changes."
+                    ),
+                },
+                "target": {
+                    "type": "string",
+                    "description": (
+                        "Optional target git revision to compare against 'base'. "
+                        "When omitted, compares 'base' against the current working tree."
+                    ),
+                },
             },
+        },
+        "annotations": {
+            "title": "Check Git Diff",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
         },
     },
     {
         "name": "astgate_audit",
-        "description": "Run a read-only structural audit across recent commits in the repository.",
+        "title": "Audit Recent Commits",
+        "description": (
+            "Run a read-only retrospective audit across recent non-merge commits in the repository "
+            "and return a Markdown summary of rule distribution and top flagged files. "
+            "Use this to inspect repository history and baseline noise; use astgate_check instead "
+            "to validate uncommitted edits or a specific diff range."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "commits": {"type": "integer", "minimum": 1, "default": 20},
+                "commits": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 20,
+                    "description": (
+                        "Maximum number of recent non-merge commits to analyze. "
+                        "Must be a positive integer; defaults to 20."
+                    ),
+                },
             },
+        },
+        "annotations": {
+            "title": "Audit Recent Commits",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
         },
     },
     {
         "name": "astgate_explain_rule",
-        "description": "Return description and remediation guidance for an AstGate rule ID.",
+        "title": "Explain AstGate Rule",
+        "description": (
+            "Look up the short name, technical description, and remediation guidance for an "
+            "AstGate rule ID returned by astgate_check or astgate_audit. "
+            "Does not read git history or run repository checks."
+        ),
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "rule_id": {"type": "string"},
+                "rule_id": {
+                    "type": "string",
+                    "enum": sorted(RULE_CATALOG),
+                    "description": (
+                        "AstGate rule identifier to explain (case-insensitive), "
+                        "for example 'TEST_WEAKENED' or 'SWALLOWED_EXCEPTION'."
+                    ),
+                },
             },
             "required": ["rule_id"],
+        },
+        "annotations": {
+            "title": "Explain AstGate Rule",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
         },
     },
 ]
@@ -159,6 +245,7 @@ def handle_jsonrpc_message(
             "protocolVersion": _PROTOCOL_VERSION,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "astgate", "version": __version__},
+            "instructions": _SERVER_INSTRUCTIONS,
         }
     elif method == "ping":
         result = {}

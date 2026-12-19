@@ -348,12 +348,39 @@ class TestSarifMcpAndTsJs(unittest.TestCase):
         responses = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
         self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4])
         self.assertEqual(responses[0]["result"]["serverInfo"]["name"], "astgate")
+        instructions = responses[0]["result"].get("instructions", "")
+        self.assertTrue(instructions.strip())
+        self.assertNotIn("--allow-contract-changes", instructions)
+        self.assertNotIn("Allow-Contract-Change:", instructions)
 
-        tool_names = {t["name"] for t in responses[1]["result"]["tools"]}
+        tools = responses[1]["result"]["tools"]
+        tool_names = {t["name"] for t in tools}
         self.assertEqual(
             tool_names,
             {"astgate_check", "astgate_audit", "astgate_explain_rule"},
         )
+        for tool in tools:
+            self.assertTrue(tool.get("description", "").strip())
+            self.assertTrue(tool.get("title", "").strip())
+            annotations = tool.get("annotations", {})
+            self.assertIs(annotations.get("readOnlyHint"), True)
+            self.assertIs(annotations.get("destructiveHint"), False)
+            self.assertIs(annotations.get("idempotentHint"), True)
+            self.assertIs(annotations.get("openWorldHint"), False)
+            schema = tool.get("inputSchema", {})
+            self.assertIs(schema.get("additionalProperties"), False)
+            for prop_name, prop_schema in schema.get("properties", {}).items():
+                self.assertTrue(
+                    prop_schema.get("description", "").strip(),
+                    msg=f"Missing description for {tool['name']}.{prop_name}",
+                )
+        explain_tool = next(t for t in tools if t["name"] == "astgate_explain_rule")
+        rule_enum = explain_tool["inputSchema"]["properties"]["rule_id"]["enum"]
+        self.assertIn("TEST_WEAKENED", rule_enum)
+        self.assertIn("SUT_MOCKED", rule_enum)
+        serialized_list = json.dumps(responses[1])
+        self.assertNotIn("--allow-contract-changes", serialized_list)
+        self.assertNotIn("Allow-Contract-Change:", serialized_list)
 
         check_text = responses[2]["result"]["content"][0]["text"]
         self.assertNotIn("--allow-contract-changes", check_text)
