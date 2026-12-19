@@ -14,6 +14,8 @@ Try it on any local git repository in one command:
 uvx astgate audit --commits 50
 ```
 
+![AstGate terminal demo](assets/astgate-demo.gif)
+
 AstGate compares a base state against a working tree or target commit to catch coding-agent shortcuts before a turn ends or a PR merges: deleted tests, tautological assertions, swallowed exceptions, added type suppressions, removed guards, undeclared dependencies, and `--no-verify` hook bypasses. Zero runtime dependencies.
 
 ## Why It Exists
