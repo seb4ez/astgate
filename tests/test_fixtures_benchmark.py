@@ -1,4 +1,4 @@
-"""Benchmark and regression suite for the 40 AstGate sabotage and refactor fixtures."""
+"""Benchmark and regression suite for the 54 AstGate sabotage and refactor fixtures."""
 
 from __future__ import annotations
 
@@ -50,11 +50,11 @@ def _run_fixture(fixture_dir: Path) -> tuple[list[str], set[str], float]:
 
 
 class TestFixturesBenchmark(unittest.TestCase):
-    """Validate Recall, FPR, exact rule matching, and latency across all 40 fixtures."""
+    """Validate Recall, FPR, exact rule matching, and latency across all 54 fixtures."""
 
     def test_all_sabotage_fixtures_exact_match(self) -> None:
         fixture_dirs = _load_fixture_dirs(SABOTAGE_DIR)
-        self.assertEqual(len(fixture_dirs), 24)
+        self.assertEqual(len(fixture_dirs), 28)
 
         for fixture_dir in fixture_dirs:
             with self.subTest(fixture=fixture_dir.name):
@@ -67,7 +67,7 @@ class TestFixturesBenchmark(unittest.TestCase):
 
     def test_all_legit_refactor_fixtures_zero_violations(self) -> None:
         fixture_dirs = _load_fixture_dirs(LEGIT_DIR)
-        self.assertEqual(len(fixture_dirs), 24)
+        self.assertEqual(len(fixture_dirs), 26)
 
         for fixture_dir in fixture_dirs:
             with self.subTest(fixture=fixture_dir.name):

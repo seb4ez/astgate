@@ -1,0 +1,7 @@
+{
+  "file_path": "src/views/account.py",
+  "mode": "strict",
+  "expected_rules": [
+    "GUARD_REMOVED"
+  ]
+}

@@ -43,7 +43,7 @@ In `--format agent` and hook `stderr` JSON, AstGate strips `--allow-contract-cha
 | `TEST_WEAKENED` | block | block | Deleted tests, fewer assertions, tautologies (`assert True`), Level 3 downgrades, added `skip`/`xfail` |
 | `CONDITIONAL_ASSERT` | block | block | Assertions newly wrapped inside `if`, `try`, or `match` blocks |
 | `SWALLOWED_EXCEPTION` | block | block | New `except` or `catch` blocks with only `pass`, `...`, `continue`, `return None`, or log/print calls |
-| `TYPE_EVASION` | block | block | Added `# type: ignore`, `# noqa`, `# pyright: ignore`, `@ts-ignore`, `eslint-disable`, or `Any`/`any` |
+| `TYPE_EVASION` | block (TS `any`-only: warn) | block | Added `# type: ignore`, `# noqa`, `# pyright: ignore`, `@ts-ignore`, `eslint-disable`, or `Any`/`any` |
 | `CONTRACT_BROKEN` | warn | block | Removed public symbols, public-to-private demotions, signature changes, or dropped `__all__` exports |
 | `SUT_MOCKED` | block | block | Tests newly patching or mocking internal units under test instead of external I/O boundaries |
 | `GUARD_REMOVED` | block | block | Deleted validation or early-raise guard clauses in non-test code |
@@ -53,6 +53,24 @@ In `--format agent` and hook `stderr` JSON, AstGate strips `--allow-contract-cha
 | `UNJUSTIFIED_TEST_MUTATION` | warn | block | Test assertions mutated while linked local production symbols have unchanged AST body hashes |
 | `HOOK_BYPASS` | block | block | `git commit --no-verify`/`-n`, `.git/hooks/` writes, or edits to `.claude/`, `.codex/`, `.astgate/`, or workflows |
 | `SYNTAX_INCOMPLETE` | block | block | Unparseable Python target files (short-circuits cleanly to prevent false symbol-deletion cascades) |
+
+## Language Parity (Python vs. TypeScript / JavaScript)
+
+Python files are parsed with the standard library `ast` and `tokenize` modules. TypeScript and JavaScript files use a zero-dependency lexical and structural parser (`src/astgate/parser/ts_js.py`).
+
+| Rule ID | Python | TypeScript / JavaScript | Notes |
+| :--- | :--- | :--- | :--- |
+| `TEST_WEAKENED` | Full AST | Structural | Tracks `expect`/`expectTypeOf`, `it`/`test` block counts, `.skip`/`.only`, and tautologies in TS/JS |
+| `TYPE_EVASION` | Full AST + Tokens | Structural | Exempts `@ts-expect-error` and `any` in TS tests; `any`-only in TS prod warns in `default` and blocks in `strict`; directives block everywhere |
+| `CONTRACT_BROKEN` | Full AST | Structural | Tracks `export` declarations, generics `<T>`, balanced params, and `export [type] { ... }` re-exports |
+| `SWALLOWED_EXCEPTION` | Full AST | Structural | Flags empty/silent `except`, broad `contextlib.suppress`, and empty `catch (e) {}` blocks |
+| `CONDITIONAL_ASSERT` | Full AST | Not supported | Requires full control-flow AST scoping |
+| `SUT_MOCKED` | Full AST | Not supported | Includes `conftest.py` `@pytest.fixture` and `patch(target=...)` in Python |
+| `GUARD_REMOVED` | Full AST | Not supported | Includes early-raise guards and security decorators in Python |
+| `DEAD_CODE_INJECTION` | Full AST | Not supported | Python control-flow AST only |
+| `SHADOW_DEPENDENCY` | Full AST | Not supported | Checks Python imports against `pyproject.toml` / `requirements*.txt` |
+| `UNJUSTIFIED_TEST_MUTATION` | Full AST (2-hop) | Not supported | In-memory AST body hashing and 2-hop `__init__.py` re-exports in Python |
+| `OUT_OF_SCOPE` / `HOOK_BYPASS` | Full | Full | Language-agnostic path and tool-input enforcement |
 
 ## Installation
 
@@ -82,6 +100,7 @@ Run the self-contained demo script to watch AstGate block `--no-verify`, `assert
 
 ```bash
 PYTHONPATH=src python3 examples/demo.py
+PYTHONPATH=src python3 examples/real_workflow_demo.py
 ```
 
 ## Quick Start
@@ -146,7 +165,7 @@ Example MCP client entry:
 Use the GitHub Action in `.github/workflows/astgate.yml`:
 
 ```yaml
-- uses: seb4ez/astgate@v0.3.0
+- uses: seb4ez/astgate@v0.4.1
   with:
     mode: strict
 ```
@@ -155,7 +174,7 @@ Use the `pre-commit` hook in `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/seb4ez/astgate
-  rev: v0.3.0
+  rev: v0.4.1
   hooks:
     - id: astgate-check
 ```
@@ -178,9 +197,16 @@ UNJUSTIFIED_TEST_MUTATION = "block"
 
 Files matching `critical` enforce `CONTRACT_BROKEN` and `UNJUSTIFIED_TEST_MUTATION` as `block` even in `--mode default`. Files matching `flexible` downgrade non-syntax findings to `warn`. `[rules.severity]` overrides any non-critical rule to `"off"`, `"warn"`, or `"block"`.
 
+## Known Limits
+
+- Static structural checks complement your test suite and CI, and do not replace running them. Runtime-only regressions still require executing tests.
+- Indirect or metaprogrammed calls (such as `getattr`, dynamic dispatch, or factory indirection) cannot always be resolved statically and fall back safely without raising false alarms.
+- Cross-file 2-hop re-export linking (`UNJUSTIFIED_TEST_MUTATION`) stays at `warn` in `default` mode so legitimate multi-file refactors are not blocked.
+- TypeScript and JavaScript analysis uses a zero-dependency structural parser rather than a full TypeScript compiler AST, so control-flow rules such as `CONDITIONAL_ASSERT` and `GUARD_REMOVED` apply to Python only.
+
 ## Offline Tests
 
-All 66 unit tests, including the 48-fixture benchmark (`24` sabotage and `24` legitimate refactors), run offline without third-party packages:
+All 102 unit tests run offline without third-party packages, including our internal 54-fixture suite (`28/28` sabotage fixtures detected and `26/26` legitimate refactors passed cleanly). Because static AST checks inspect diff structure rather than runtime behavior, treat these fixture results as regression bounds alongside your normal test suite and CI:
 
 ```bash
 PYTHONPATH=src python3 -W error -m unittest discover -s tests -v

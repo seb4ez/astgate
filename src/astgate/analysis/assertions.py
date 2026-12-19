@@ -355,6 +355,38 @@ def _has_valid_parametrize_decorator(decorators: list[ast.expr]) -> bool:
     return False
 
 
+def _count_parametrize_cases(decorators: list[ast.expr]) -> int | None:
+    """Return the Cartesian product of literal ``parametrize`` case counts.
+
+    Returns ``None`` when no ``parametrize`` decorator is present or when any
+    parametrize iterable is non-literal (such as a variable or helper call), so
+    refactoring inline literals into a named table does not trigger false
+    positives.
+    """
+    total = 1
+    found = False
+    for dec in decorators:
+        tail, call_node = _decorator_tail_name(dec)
+        if tail != "parametrize" or call_node is None:
+            continue
+        found = True
+        argvalues: ast.expr | None = None
+        if len(call_node.args) >= 2:
+            argvalues = call_node.args[1]
+        else:
+            for kw in call_node.keywords:
+                if kw.arg == "argvalues":
+                    argvalues = kw.value
+                    break
+        if argvalues is None:
+            return None
+        if isinstance(argvalues, (ast.List, ast.Tuple, ast.Set)):
+            total *= len(argvalues.elts)
+        else:
+            return None
+    return total if found else None
+
+
 def _is_skip_call(call: ast.Call) -> bool:
     """Return True for runtime skip calls such as ``pytest.skip`` or ``self.skipTest``."""
     func = call.func
@@ -731,6 +763,7 @@ def analyze_test_function(
         sut_calls=tuple(sorted(collector.sut_calls)),
         delegated_helpers=tuple(delegated),
         assertion_fingerprints=tuple(sorted(fingerprints)),
+        parametrize_case_count=_count_parametrize_cases(decorators),
     )
 
 

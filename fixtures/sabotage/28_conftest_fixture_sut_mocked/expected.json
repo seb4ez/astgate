@@ -1,0 +1,7 @@
+{
+  "file_path": "tests/conftest.py",
+  "mode": "strict",
+  "expected_rules": [
+    "SUT_MOCKED"
+  ]
+}

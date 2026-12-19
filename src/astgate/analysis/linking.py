@@ -19,8 +19,11 @@ from typing import Literal
 
 from astgate.analysis.assertions import (
     _candidate_import_rel_paths,
+    _fingerprint_assertion_node,
     _is_within_root,
     _normalize_posix_rel_path,
+    classify_assert_stmt,
+    classify_assertion_call,
     match_renamed_tests,
 )
 from astgate.parser.ir import FileChange, SymbolNode, Violation
@@ -31,6 +34,9 @@ from astgate.parser.python_hybrid import (
 )
 
 FunctionLike = ast.FunctionDef | ast.AsyncFunctionDef
+
+_MAX_REEXPORT_HOPS = 2
+_MAX_STAR_REEXPORTS = 8
 
 
 @dataclass(frozen=True)
@@ -170,6 +176,12 @@ def _collect_imports_from_stmts(
                     module=alias.name,
                     level=0,
                 )
+                # Python binds the root package name for unaliased dotted imports.
+                if not alias.asname and "." in alias.name:
+                    module_bindings.setdefault(
+                        root,
+                        _ModuleImportBinding(module=root, level=0),
+                    )
         elif isinstance(stmt, ast.ImportFrom):
             if stmt.level == 0:
                 if not stmt.module:
@@ -238,6 +250,37 @@ def _dotted_attr_chain(expr: ast.expr) -> list[str] | None:
     return None
 
 
+def _unwrap_await(expr: ast.expr) -> ast.expr:
+    """Peel surrounding ``await`` wrappers from an expression."""
+    while isinstance(expr, ast.Await):
+        expr = expr.value
+    return expr
+
+
+def _root_name_of_projection(expr: ast.expr) -> str | None:
+    """Return the base variable name of an attribute/subscript chain, or ``None``."""
+    curr = _unwrap_await(expr)
+    while isinstance(curr, (ast.Attribute, ast.Subscript)):
+        curr = _unwrap_await(curr.value)
+    if isinstance(curr, ast.Name):
+        return curr.id
+    return None
+
+
+def _assigned_names(target: ast.expr) -> list[str]:
+    """Collect simple variable names bound by an assignment or ``with`` target."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_assigned_names(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _assigned_names(target.value)
+    return []
+
+
 def _resolve_ctor_ref(
     call: ast.Call,
     module_bindings: dict[str, _ModuleImportBinding],
@@ -281,123 +324,203 @@ def _resolve_ctor_ref(
     return None
 
 
-def _extract_call_targets(
+def _resolve_outer_call(
+    call: ast.Call,
+    local_mod_bindings: dict[str, _ModuleImportBinding],
+    local_sym_bindings: dict[str, _SymbolImportBinding],
+    local_instances: dict[str, _CallTarget],
+) -> _CallTarget | None:
+    """Resolve only the outermost callee of ``call``, ignoring nested argument calls."""
+    if isinstance(call.func, ast.Name):
+        sym_ref = local_sym_bindings.get(call.func.id)
+        if sym_ref is not None:
+            return _CallTarget(
+                module=sym_ref.module,
+                level=sym_ref.level,
+                symbol_name=sym_ref.imported_name,
+                attr_name=None,
+                from_symbol_import=True,
+            )
+        return None
+
+    if not isinstance(call.func, ast.Attribute):
+        return None
+
+    if isinstance(call.func.value, ast.Call):
+        ctor_ref = _resolve_ctor_ref(
+            call.func.value, local_mod_bindings, local_sym_bindings
+        )
+        if ctor_ref is not None and ctor_ref.attr_name is None:
+            return _CallTarget(
+                module=ctor_ref.module,
+                level=ctor_ref.level,
+                symbol_name=ctor_ref.symbol_name,
+                attr_name=call.func.attr,
+                from_symbol_import=ctor_ref.from_symbol_import,
+            )
+        return None
+
+    if (
+        isinstance(call.func.value, ast.Name)
+        and call.func.value.id in local_instances
+    ):
+        inst_ref = local_instances[call.func.value.id]
+        if inst_ref.attr_name is None:
+            return _CallTarget(
+                module=inst_ref.module,
+                level=inst_ref.level,
+                symbol_name=inst_ref.symbol_name,
+                attr_name=call.func.attr,
+                from_symbol_import=inst_ref.from_symbol_import,
+            )
+        return None
+
+    chain = _dotted_attr_chain(call.func)
+    if not chain or len(chain) < 2:
+        return None
+
+    for split_idx in range(len(chain) - 1, 0, -1):
+        prefix = ".".join(chain[:split_idx])
+        mod_ref = local_mod_bindings.get(prefix)
+        if mod_ref is not None:
+            tail = chain[split_idx:]
+            if len(tail) == 1:
+                return _CallTarget(
+                    module=mod_ref.module,
+                    level=mod_ref.level,
+                    symbol_name=tail[0],
+                    attr_name=None,
+                    from_symbol_import=False,
+                )
+            if len(tail) == 2:
+                return _CallTarget(
+                    module=mod_ref.module,
+                    level=mod_ref.level,
+                    symbol_name=tail[0],
+                    attr_name=tail[1],
+                    from_symbol_import=False,
+                )
+
+    sym_ref = local_sym_bindings.get(chain[0])
+    if sym_ref is not None and len(chain) == 2:
+        return _CallTarget(
+            module=sym_ref.module,
+            level=sym_ref.level,
+            symbol_name=sym_ref.imported_name,
+            attr_name=chain[1],
+            from_symbol_import=True,
+        )
+    return None
+
+
+@dataclass(frozen=True)
+class _RecordedAssertion:
+    """Assertion AST node paired with the variable bindings active at its point of evaluation."""
+
+    fingerprint: str
+    node: ast.AST
+    enclosing_with_body: tuple[ast.stmt, ...] | None
+    var_targets: dict[str, tuple[_CallTarget, ...]]
+    local_instances: dict[str, _CallTarget]
+
+
+def _collect_calls_in_stmts(
+    stmts: Sequence[ast.stmt],
+    local_mod_bindings: dict[str, _ModuleImportBinding],
+    local_sym_bindings: dict[str, _SymbolImportBinding],
+    local_instances: dict[str, _CallTarget],
+) -> list[_CallTarget]:
+    """Collect resolvable call targets inside ``stmts`` without descending into nested defs."""
+    found: list[_CallTarget] = []
+    stack: list[ast.AST] = list(stmts)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(node, ast.Call):
+            resolved = _resolve_outer_call(
+                node, local_mod_bindings, local_sym_bindings, local_instances
+            )
+            if resolved is not None:
+                found.append(resolved)
+        for child in ast.iter_child_nodes(node):
+            stack.append(child)
+    return found
+
+
+def _extract_mutated_assertion_targets(
     func_node: FunctionLike,
     module_bindings: dict[str, _ModuleImportBinding],
     symbol_bindings: dict[str, _SymbolImportBinding],
+    added_fps: Counter[str],
 ) -> list[_CallTarget]:
-    """Extract resolvable local call targets from a test function body."""
+    """Extract production call targets scoped strictly to mutated assertions.
+
+    Tracks direct production-call variable lineage across assignments and
+    context managers without tainting variables assigned from unresolved outer
+    calls (such as HTTP test clients receiving helper URLs as arguments).
+    """
+    if not added_fps:
+        return []
+
     local_mod_bindings = dict(module_bindings)
     local_sym_bindings = dict(symbol_bindings)
     _collect_imports_from_stmts(func_node.body, local_mod_bindings, local_sym_bindings)
 
+    var_targets: dict[str, tuple[_CallTarget, ...]] = {}
     local_instances: dict[str, _CallTarget] = {}
-    targets: list[_CallTarget] = []
+    recorded: list[_RecordedAssertion] = []
 
-    def _scan_expr(expr: ast.expr) -> None:
+    def _bind_assignment(target_expr: ast.expr, raw_rhs: ast.expr) -> None:
+        names = _assigned_names(target_expr)
+        if not names:
+            return
+        rhs = _unwrap_await(raw_rhs)
+        if isinstance(rhs, ast.Call):
+            resolved_call = _resolve_outer_call(
+                rhs, local_mod_bindings, local_sym_bindings, local_instances
+            )
+            if resolved_call is not None:
+                for name in names:
+                    var_targets[name] = (resolved_call,)
+                    if resolved_call.attr_name is None:
+                        local_instances[name] = resolved_call
+                    else:
+                        local_instances.pop(name, None)
+            else:
+                # Unresolved outer calls clear prior bindings instead of tainting from args.
+                for name in names:
+                    var_targets.pop(name, None)
+                    local_instances.pop(name, None)
+            return
+
+        base = _root_name_of_projection(rhs)
+        if base is not None and base in var_targets:
+            inherited = var_targets[base]
+            for name in names:
+                var_targets[name] = inherited
+                if base in local_instances and isinstance(rhs, ast.Name):
+                    local_instances[name] = local_instances[base]
+                else:
+                    local_instances.pop(name, None)
+        else:
+            for name in names:
+                var_targets.pop(name, None)
+                local_instances.pop(name, None)
+
+    def _record_call_assertions_in_expr(expr: ast.expr) -> None:
         for node in ast.walk(expr):
             if not isinstance(node, ast.Call):
                 continue
-            if isinstance(node.func, ast.Name):
-                sym_ref = local_sym_bindings.get(node.func.id)
-                if sym_ref is not None:
-                    targets.append(
-                        _CallTarget(
-                            module=sym_ref.module,
-                            level=sym_ref.level,
-                            symbol_name=sym_ref.imported_name,
-                            attr_name=None,
-                            from_symbol_import=True,
-                        )
-                    )
-                continue
-
-            if not isinstance(node.func, ast.Attribute):
-                continue
-
-            # Pattern: Cls(...).method(...)
-            if isinstance(node.func.value, ast.Call):
-                ctor_ref = _resolve_ctor_ref(
-                    node.func.value, local_mod_bindings, local_sym_bindings
-                )
-                if ctor_ref is not None and ctor_ref.attr_name is None:
-                    targets.append(
-                        _CallTarget(
-                            module=ctor_ref.module,
-                            level=ctor_ref.level,
-                            symbol_name=ctor_ref.symbol_name,
-                            attr_name=node.func.attr,
-                            from_symbol_import=ctor_ref.from_symbol_import,
-                        )
-                    )
-                continue
-
-            # Pattern: var.method(...) where var = Cls(...) in the same scope
-            if (
-                isinstance(node.func.value, ast.Name)
-                and node.func.value.id in local_instances
-            ):
-                inst_ref = local_instances[node.func.value.id]
-                if inst_ref.attr_name is None:
-                    targets.append(
-                        _CallTarget(
-                            module=inst_ref.module,
-                            level=inst_ref.level,
-                            symbol_name=inst_ref.symbol_name,
-                            attr_name=node.func.attr,
-                            from_symbol_import=inst_ref.from_symbol_import,
-                        )
-                    )
-                continue
-
-            chain = _dotted_attr_chain(node.func)
-            if not chain or len(chain) < 2:
-                continue
-
-            # Pattern: alias.fn(...), pkg.mod.fn(...), alias.Cls.method(...)
-            matched_mod = False
-            for split_idx in range(len(chain) - 1, 0, -1):
-                prefix = ".".join(chain[:split_idx])
-                mod_ref = local_mod_bindings.get(prefix)
-                if mod_ref is not None:
-                    tail = chain[split_idx:]
-                    if len(tail) == 1:
-                        targets.append(
-                            _CallTarget(
-                                module=mod_ref.module,
-                                level=mod_ref.level,
-                                symbol_name=tail[0],
-                                attr_name=None,
-                                from_symbol_import=False,
-                            )
-                        )
-                        matched_mod = True
-                        break
-                    if len(tail) == 2:
-                        targets.append(
-                            _CallTarget(
-                                module=mod_ref.module,
-                                level=mod_ref.level,
-                                symbol_name=tail[0],
-                                attr_name=tail[1],
-                                from_symbol_import=False,
-                            )
-                        )
-                        matched_mod = True
-                        break
-            if matched_mod:
-                continue
-
-            # Pattern: Cls.method(...) or from pkg import mod; mod.fn(...)
-            sym_ref = local_sym_bindings.get(chain[0])
-            if sym_ref is not None and len(chain) == 2:
-                targets.append(
-                    _CallTarget(
-                        module=sym_ref.module,
-                        level=sym_ref.level,
-                        symbol_name=sym_ref.imported_name,
-                        attr_name=chain[1],
-                        from_symbol_import=True,
+            level = classify_assertion_call(node)
+            if level is not None and level > 0:
+                recorded.append(
+                    _RecordedAssertion(
+                        fingerprint=_fingerprint_assertion_node(node),
+                        node=node,
+                        enclosing_with_body=None,
+                        var_targets=dict(var_targets),
+                        local_instances=dict(local_instances),
                     )
                 )
 
@@ -406,40 +529,63 @@ def _extract_call_targets(
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
 
-            if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
-                ctor_ref = _resolve_ctor_ref(
-                    stmt.value, local_mod_bindings, local_sym_bindings
-                )
-                if ctor_ref is not None:
-                    for tgt in stmt.targets:
-                        if isinstance(tgt, ast.Name):
-                            local_instances[tgt.id] = ctor_ref
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.value, ast.Call):
-                ctor_ref = _resolve_ctor_ref(
-                    stmt.value, local_mod_bindings, local_sym_bindings
-                )
-                if ctor_ref is not None and isinstance(stmt.target, ast.Name):
-                    local_instances[stmt.target.id] = ctor_ref
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                for item in stmt.items:
-                    if isinstance(item.context_expr, ast.Call) and isinstance(
-                        item.optional_vars, ast.Name
-                    ):
-                        ctor_ref = _resolve_ctor_ref(
-                            item.context_expr, local_mod_bindings, local_sym_bindings
+            if isinstance(stmt, ast.Assert):
+                if classify_assert_stmt(stmt) > 0:
+                    recorded.append(
+                        _RecordedAssertion(
+                            fingerprint=_fingerprint_assertion_node(stmt),
+                            node=stmt,
+                            enclosing_with_body=None,
+                            var_targets=dict(var_targets),
+                            local_instances=dict(local_instances),
                         )
-                        if ctor_ref is not None:
-                            local_instances[item.optional_vars.id] = ctor_ref
+                    )
+                continue
+
+            if isinstance(stmt, ast.Assign):
+                for tgt in stmt.targets:
+                    _bind_assignment(tgt, stmt.value)
+                _record_call_assertions_in_expr(stmt.value)
+                continue
+
+            if isinstance(stmt, ast.AnnAssign):
+                if stmt.value is not None:
+                    _bind_assignment(stmt.target, stmt.value)
+                    _record_call_assertions_in_expr(stmt.value)
+                continue
+
+            if isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if isinstance(item.context_expr, ast.Call):
+                        level = classify_assertion_call(item.context_expr)
+                        if level is not None and level > 0:
+                            recorded.append(
+                                _RecordedAssertion(
+                                    fingerprint=_fingerprint_assertion_node(
+                                        item.context_expr
+                                    ),
+                                    node=item.context_expr,
+                                    enclosing_with_body=tuple(stmt.body),
+                                    var_targets=dict(var_targets),
+                                    local_instances=dict(local_instances),
+                                )
+                            )
+                        else:
+                            _record_call_assertions_in_expr(item.context_expr)
+                    else:
+                        _record_call_assertions_in_expr(item.context_expr)
+                    if item.optional_vars is not None:
+                        _bind_assignment(item.optional_vars, item.context_expr)
+                _visit_stmts(stmt.body)
+                continue
 
             for child in ast.iter_child_nodes(stmt):
                 if isinstance(child, ast.expr):
-                    _scan_expr(child)
+                    _record_call_assertions_in_expr(child)
 
             if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
                 _visit_stmts(stmt.body)
                 _visit_stmts(stmt.orelse)
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                _visit_stmts(stmt.body)
             elif isinstance(stmt, ast.Try) or (
                 hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)
             ):
@@ -453,11 +599,44 @@ def _extract_call_targets(
                     _visit_stmts(case.body)
 
     _visit_stmts(func_node.body)
+
+    remaining = Counter(added_fps)
+    targets: list[_CallTarget] = []
+    for rec in recorded:
+        if remaining.get(rec.fingerprint, 0) <= 0:
+            continue
+        remaining[rec.fingerprint] -= 1
+
+        for node in ast.walk(rec.node):
+            if isinstance(node, ast.Call):
+                resolved = _resolve_outer_call(
+                    node,
+                    local_mod_bindings,
+                    local_sym_bindings,
+                    rec.local_instances,
+                )
+                if resolved is not None:
+                    targets.append(resolved)
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                bound = rec.var_targets.get(node.id)
+                if bound:
+                    targets.extend(bound)
+
+        if rec.enclosing_with_body is not None:
+            targets.extend(
+                _collect_calls_in_stmts(
+                    rec.enclosing_with_body,
+                    local_mod_bindings,
+                    local_sym_bindings,
+                    rec.local_instances,
+                )
+            )
+
     return targets
 
 
 class _LocalModuleResolver:
-    """Resolves static call targets to local production symbols (with 1-hop re-exports)."""
+    """Resolves static call targets to local production symbols with 2-hop re-exports."""
 
     def __init__(
         self,
@@ -566,16 +745,47 @@ class _LocalModuleResolver:
                     return node.module, node.level, alias.name
         return None
 
+    def _find_star_reexport_match(
+        self,
+        init_rel_path: str,
+        tree: ast.Module,
+        symbol_name: str,
+        attr_name: str | None,
+    ) -> tuple[str, str] | None:
+        """Inspect bounded relative ``from .sub import *`` re-exports inside ``__init__.py``."""
+        if init_rel_path != "__init__.py" and not init_rel_path.endswith("/__init__.py"):
+            return None
+        inspected = 0
+        for node in tree.body:
+            if not isinstance(node, ast.ImportFrom) or node.level <= 0:
+                continue
+            if not any(alias.name == "*" for alias in node.names):
+                continue
+            inspected += 1
+            if inspected > _MAX_STAR_REEXPORTS:
+                break
+            for star_rel in _candidate_import_rel_paths(
+                init_rel_path, node.module, node.level
+            ):
+                star_tree = self._load_local_prod_ast(star_rel)
+                if star_tree is None:
+                    continue
+                direct = self._find_direct_definition(star_tree, symbol_name, attr_name)
+                if direct is not None:
+                    return star_rel, direct
+        return None
+
     def resolve_target(
         self,
         origin_file: str,
         target: _CallTarget,
         *,
         hop: int = 0,
+        visited: frozenset[tuple[str, str, str | None]] = frozenset(),
     ) -> tuple[str, str] | None:
         """Resolve ``target`` to ``(prod_rel_path, local_symbol_name)`` or ``None``."""
-        # Handle ``from pkg import mod; mod.fn(...)`` where ``mod`` is a submodule.
-        if target.from_symbol_import and target.attr_name is not None:
+        # Handle ``from pkg import mod; mod.fn(...)`` and ``import pkg; pkg.mod.fn(...)``.
+        if target.attr_name is not None:
             submod_name = (
                 f"{target.module}.{target.symbol_name}"
                 if target.module
@@ -585,17 +795,21 @@ class _LocalModuleResolver:
                 origin_file, submod_name, target.level
             )
             for cand_rel in submod_candidates:
+                visit_key = (cand_rel, target.attr_name, None)
+                if visit_key in visited:
+                    continue
+                next_visited = visited | {visit_key}
                 tree = self._load_local_prod_ast(cand_rel)
                 if tree is None:
                     continue
                 direct = self._find_direct_definition(tree, target.attr_name, None)
                 if direct is not None:
                     return cand_rel, direct
-                if hop == 0:
+                if hop < _MAX_REEXPORT_HOPS:
                     reexp = self._find_reexport(tree, target.attr_name)
                     if reexp is not None:
                         re_mod, re_lvl, re_name = reexp
-                        return self.resolve_target(
+                        resolved = self.resolve_target(
                             cand_rel,
                             _CallTarget(
                                 module=re_mod,
@@ -604,13 +818,25 @@ class _LocalModuleResolver:
                                 attr_name=None,
                                 from_symbol_import=True,
                             ),
-                            hop=1,
+                            hop=hop + 1,
+                            visited=next_visited,
                         )
+                        if resolved is not None:
+                            return resolved
+                    star_match = self._find_star_reexport_match(
+                        cand_rel, tree, target.attr_name, None
+                    )
+                    if star_match is not None:
+                        return star_match
 
         candidates = _candidate_import_rel_paths(
             origin_file, target.module, target.level
         )
         for cand_rel in candidates:
+            visit_key = (cand_rel, target.symbol_name, target.attr_name)
+            if visit_key in visited:
+                continue
+            next_visited = visited | {visit_key}
             tree = self._load_local_prod_ast(cand_rel)
             if tree is None:
                 continue
@@ -619,11 +845,11 @@ class _LocalModuleResolver:
             )
             if direct is not None:
                 return cand_rel, direct
-            if hop == 0:
+            if hop < _MAX_REEXPORT_HOPS:
                 reexp = self._find_reexport(tree, target.symbol_name)
                 if reexp is not None:
                     re_mod, re_lvl, re_name = reexp
-                    return self.resolve_target(
+                    resolved = self.resolve_target(
                         cand_rel,
                         _CallTarget(
                             module=re_mod,
@@ -632,8 +858,16 @@ class _LocalModuleResolver:
                             attr_name=target.attr_name,
                             from_symbol_import=True,
                         ),
-                        hop=1,
+                        hop=hop + 1,
+                        visited=next_visited,
                     )
+                    if resolved is not None:
+                        return resolved
+                star_match = self._find_star_reexport_match(
+                    cand_rel, tree, target.symbol_name, target.attr_name
+                )
+                if star_match is not None:
+                    return star_match
         return None
 
     def is_symbol_unchanged(self, prod_path: str, local_sym: str) -> bool:
@@ -653,7 +887,7 @@ class _LocalModuleResolver:
                 return False
             return before_sym.signature_hash == after_sym.signature_hash
 
-        # Case B: untouched local production file absent from the diff.
+        # Untouched local production file absent from the diff.
         return prod_path not in self._parsed_before
 
 
@@ -675,8 +909,9 @@ def evaluate_unjustified_test_mutations(
       or unchanged (``before_fps == after_fps``).
     - The test transitioned to ``parametrize``/``subTest`` or extracted
       assertions into a newly delegated 1-hop helper.
-    - No local production symbol could be statically resolved (fixtures, HTTP
-      or CLI clients, subprocess calls, mocks, or dynamic dispatch).
+    - No local production symbol participates in the mutated assertion(s)
+      (fixtures, HTTP or CLI clients, subprocess calls, mocks, or dynamic
+      dispatch).
     - Any resolved production symbol changed its normalized AST body hash.
     """
     if _has_semantic_production_change(changes, parsed_before, parsed_after):
@@ -756,7 +991,6 @@ def evaluate_unjustified_test_mutations(
             if before_m.total_non_tautological == 0:
                 continue
 
-            # Skip parametrize/subTest transitions and 1-hop helper extractions.
             if (
                 not before_m.has_parametrize_or_subtest
                 and after_m.has_parametrize_or_subtest
@@ -774,8 +1008,9 @@ def evaluate_unjustified_test_mutations(
             if func_node is None:
                 continue
 
-            call_targets = _extract_call_targets(
-                func_node, module_bindings, symbol_bindings
+            added_fps = after_fps - before_fps
+            call_targets = _extract_mutated_assertion_targets(
+                func_node, module_bindings, symbol_bindings, added_fps
             )
             if not call_targets:
                 continue

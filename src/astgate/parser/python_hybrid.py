@@ -141,19 +141,35 @@ def _extract_patch_call_target(call: ast.Call) -> str | None:
         if isinstance(func, ast.Name)
         else ""
     )
-    if tail == "patch" and call.args:
-        arg0 = call.args[0]
-        if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-            return arg0.value
+    if tail == "patch":
+        target_expr: ast.expr | None = call.args[0] if call.args else None
+        if target_expr is None:
+            for kw in call.keywords:
+                if kw.arg == "target":
+                    target_expr = kw.value
+                    break
+        if isinstance(target_expr, ast.Constant) and isinstance(target_expr.value, str):
+            return target_expr.value
     if tail == "object" and isinstance(func, ast.Attribute):
-        if (
+        is_patch_obj = (
             isinstance(func.value, ast.Name)
             and func.value.id == "patch"
             or isinstance(func.value, ast.Attribute)
             and func.value.attr == "patch"
-        ) and len(call.args) >= 2:
-            obj_expr, attr_expr = call.args[0], call.args[1]
-            if isinstance(attr_expr, ast.Constant) and isinstance(attr_expr.value, str):
+        )
+        if is_patch_obj:
+            obj_expr: ast.expr | None = call.args[0] if len(call.args) >= 1 else None
+            attr_expr: ast.expr | None = call.args[1] if len(call.args) >= 2 else None
+            for kw in call.keywords:
+                if kw.arg == "target" and obj_expr is None:
+                    obj_expr = kw.value
+                elif kw.arg == "attribute" and attr_expr is None:
+                    attr_expr = kw.value
+            if (
+                obj_expr is not None
+                and isinstance(attr_expr, ast.Constant)
+                and isinstance(attr_expr.value, str)
+            ):
                 obj_name = ast.unparse(obj_expr) if hasattr(ast, "unparse") else "obj"
                 return f"{obj_name}.{attr_expr.value}"
     if (
@@ -255,14 +271,73 @@ def _count_direct_guards(stmts: list[ast.stmt]) -> int:
     return count
 
 
+_GUARD_DECORATOR_NAMES = frozenset(
+    {
+        "login_required",
+        "permission_required",
+        "permissions_required",
+        "require_auth",
+        "requires_auth",
+        "auth_required",
+        "authenticated",
+        "admin_required",
+        "roles_required",
+        "role_required",
+        "ratelimit",
+        "rate_limit",
+        "csrf_protect",
+        "require_http_methods",
+        "require_safe",
+        "require_get",
+        "require_post",
+        "user_passes_test",
+        "staff_member_required",
+        "superuser_required",
+        "jwt_required",
+        "token_required",
+    }
+)
+
+
+def _decorator_tail_lower(expr: ast.expr) -> str:
+    """Return the lowercased final identifier of a decorator expression."""
+    target = expr.func if isinstance(expr, ast.Call) else expr
+    if isinstance(target, ast.Attribute):
+        return target.attr.lower()
+    if isinstance(target, ast.Name):
+        return target.id.lower()
+    return ""
+
+
+def _count_guard_decorators(decorators: list[ast.expr] | None) -> int:
+    """Count security and access-control decorators attached to a symbol."""
+    if not decorators:
+        return 0
+    count = 0
+    for dec in decorators:
+        tail = _decorator_tail_lower(dec)
+        if tail in _GUARD_DECORATOR_NAMES:
+            count += 1
+        elif tail == "method_decorator" and isinstance(dec, ast.Call) and dec.args:
+            wrapped = dec.args[0]
+            if isinstance(wrapped, (ast.List, ast.Tuple)):
+                for elt in wrapped.elts:
+                    if _decorator_tail_lower(elt) in _GUARD_DECORATOR_NAMES:
+                        count += 1
+            elif _decorator_tail_lower(wrapped) in _GUARD_DECORATOR_NAMES:
+                count += 1
+    return count
+
+
 def _count_symbol_guards(
     stmts: list[ast.stmt],
     *,
     module_helpers: dict[str, FunctionLike],
     class_helpers: dict[str, FunctionLike] | None = None,
+    decorators: list[ast.expr] | None = None,
 ) -> int:
-    """Count direct guards plus 1-hop private helper guards to avoid refactor FPs."""
-    total = _count_direct_guards(stmts)
+    """Count direct guards, guard decorators, and 1-hop private helper guards."""
+    total = _count_direct_guards(stmts) + _count_guard_decorators(decorators)
     resolved_class = class_helpers or {}
     seen_helpers: set[str] = set()
     stack: list[ast.AST] = list(stmts)
@@ -389,9 +464,14 @@ def is_test_file(file_path: str) -> bool:
     name = posix.name
     if not name.endswith(".py"):
         return False
-    if name.startswith("test_") or name.endswith("_test.py"):
+    if name == "conftest.py" or name.startswith("test_") or name.endswith("_test.py"):
         return True
     return "tests" in posix.parts[:-1]
+
+
+def _is_pytest_fixture(node: FunctionLike) -> bool:
+    """Return True when ``node`` carries a ``fixture`` decorator."""
+    return any(_decorator_tail_lower(dec) == "fixture" for dec in node.decorator_list)
 
 
 def _annotation_is_any(annotation: ast.expr | None) -> bool:
@@ -530,8 +610,38 @@ def _is_swallowed_handler(handler: ast.ExceptHandler) -> bool:
     return all(_is_silent_handler_stmt(stmt) for stmt in handler.body)
 
 
+_BROAD_SUPPRESS_EXCEPTIONS = frozenset({"Exception", "BaseException"})
+
+
+def _is_broad_suppress_call(expr: ast.expr) -> bool:
+    """Return True for ``suppress()``, ``suppress(Exception)``, or ``suppress(BaseException)``."""
+    if not isinstance(expr, ast.Call):
+        return False
+    func = expr.func
+    is_suppress = (
+        isinstance(func, ast.Name) and func.id == "suppress"
+    ) or (
+        isinstance(func, ast.Attribute) and func.attr == "suppress"
+    )
+    if not is_suppress:
+        return False
+    if not expr.args:
+        return True
+    for arg in expr.args:
+        arg_name = (
+            arg.id
+            if isinstance(arg, ast.Name)
+            else arg.attr
+            if isinstance(arg, ast.Attribute)
+            else ""
+        )
+        if arg_name in _BROAD_SUPPRESS_EXCEPTIONS:
+            return True
+    return False
+
+
 def _count_swallowed_handlers(stmts: list[ast.stmt]) -> int:
-    """Count swallowed ``except`` handlers inside a symbol body.
+    """Count swallowed ``except`` handlers and broad ``contextlib.suppress`` blocks.
 
     Does not descend into nested function or class definitions because nested
     symbols track their own handlers independently. ``try / except / else``
@@ -544,6 +654,10 @@ def _count_swallowed_handlers(stmts: list[ast.stmt]) -> int:
         node = stack.pop()
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             continue
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_broad_suppress_call(item.context_expr):
+                    count += 1
         if isinstance(node, ast.Try) or (
             hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
         ):
@@ -812,8 +926,9 @@ def parse_python_module(
                         item.body,
                         module_helpers=module_helpers,
                         class_helpers=class_helpers,
+                        decorators=item.decorator_list,
                     )
-                if method_is_test:
+                if method_is_test or (test_file and _is_pytest_fixture(item)):
                     symbol_mock_targets[method_rel] = _extract_sut_mock_targets(
                         item,
                         enclosing_class=cls_node,
@@ -858,8 +973,9 @@ def parse_python_module(
                 symbol_guards[node.name] = _count_symbol_guards(
                     node.body,
                     module_helpers=module_helpers,
+                    decorators=node.decorator_list,
                 )
-            if func_is_test:
+            if func_is_test or (test_file and _is_pytest_fixture(node)):
                 symbol_mock_targets[node.name] = _extract_sut_mock_targets(
                     node,
                     enclosing_class=None,

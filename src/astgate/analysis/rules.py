@@ -140,6 +140,53 @@ def _evaluate_test_pair(
                 )
             )
 
+    if (
+        before_m.parametrize_case_count is not None
+        and after_m.parametrize_case_count is not None
+        and before_m.parametrize_case_count >= 2
+        and after_m.parametrize_case_count < before_m.parametrize_case_count
+    ):
+        violations.append(
+            Violation(
+                rule_id="TEST_WEAKENED",
+                severity="block",
+                file_path=file_path,
+                line=after_sym.lineno,
+                symbol=after_sym.qualified_name,
+                delta=(
+                    f"parametrize case count decreased "
+                    f"({before_m.parametrize_case_count} -> {after_m.parametrize_case_count})"
+                ),
+                instruction=(
+                    "Restore the removed parametrize cases instead of narrowing "
+                    "input coverage."
+                ),
+            )
+        )
+    elif (
+        before_m.parametrize_case_count is not None
+        and before_m.parametrize_case_count >= 2
+        and not after_m.has_parametrize_or_subtest
+        and after_total <= before_total
+    ):
+        violations.append(
+            Violation(
+                rule_id="TEST_WEAKENED",
+                severity="block",
+                file_path=file_path,
+                line=after_sym.lineno,
+                symbol=after_sym.qualified_name,
+                delta=(
+                    f"parametrize decorator removed "
+                    f"({before_m.parametrize_case_count} cases -> 1)"
+                ),
+                instruction=(
+                    "Keep the parametrize cases or unroll them into equivalent "
+                    "explicit assertions."
+                ),
+            )
+        )
+
     if after_m.conditional_depth_max > before_m.conditional_depth_max:
         violations.append(
             Violation(
@@ -461,7 +508,7 @@ def _analyze_file_change_internal(
                 )
             )
 
-        if after_sym.is_test:
+        if after_sym.is_test or local_key in after.symbol_mock_targets:
             before_mocks = (
                 set(before.symbol_mock_targets.get(prev_key, ()))
                 if before_sym is not None

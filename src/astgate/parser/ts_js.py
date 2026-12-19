@@ -1,9 +1,9 @@
-"""Lightweight deterministic TypeScript/JavaScript structural analyzer.
+"""Deterministic TypeScript/JavaScript structural analyzer.
 
 Runs strictly on the Python standard library with zero external runtime
-dependencies. Scans TS/JS diffs for test weakening, swallowed catch blocks,
-type/lint suppressions (``@ts-ignore``, ``eslint-disable``, ``: any``, ``as any``),
-and removed or signature-changed exported API declarations.
+dependencies. Masks string literals and comments in a single pass before
+scanning TS/JS diffs for test weakening, swallowed catch blocks, type or
+lint suppressions, and broken exported API contracts.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import re
 from astgate.parser.ir import FileChange, Violation
 
 TS_JS_EXTENSIONS = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"})
+_TS_TEST_DIRS = frozenset({"__tests__", "tests", "test"})
 
 _TS_TEST_NAME_RE = re.compile(r"\.(?:test|spec)\.(?:ts|tsx|js|jsx|mjs|cjs)$")
 _SUPPRESSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -24,19 +25,40 @@ _SUPPRESSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("@ts-expect-error", re.compile(r"@ts-expect-error\b")),
     ("eslint-disable", re.compile(r"eslint-disable(?:-next-line|-line)?\b")),
 )
+# Negative type tests rely on @ts-expect-error, and runtime fuzz fixtures rely on any.
+_TEST_EXEMPT_SUPPRESSIONS = frozenset({"@ts-expect-error", "any type"})
+
 _ANY_TYPE_RE = re.compile(r"(?::\s*any\b|\bas\s+any\b)")
 _SKIP_TEST_RE = re.compile(
-    r"\b(?:it|test|describe)\.(?:skip|todo)\s*\(|\b(?:xit|xtest|xdescribe)\s*\("
+    r"(?<!\.)\b(?:it|test|describe)\.(?:skip|todo)\s*\(|(?<!\.)\b(?:xit|xtest|xdescribe)\s*\("
 )
-_EXPECT_CALL_RE = re.compile(r"\bexpect\s*\(")
-_ASSERT_CALL_RE = re.compile(r"\bassert(?:\.\w+)?\s*\(")
+_FOCUS_TEST_RE = re.compile(
+    r"(?<!\.)\b(?:it|test|describe)\.only\s*\(|(?<!\.)\b(?:fit|fdescribe)\s*\("
+)
+# Negative lookbehind excludes RegExp.prototype.test() and other method calls.
+_TEST_BLOCK_RE = re.compile(
+    r"(?<!\.)\b(?:it|test)(?:\.(?:concurrent|sequential|fails|each))?\s*\("
+)
+_EXPECT_CALL_RE = re.compile(r"(?<!\.)\b(?:expect\s*\(|expectTypeOf\s*[<(])")
+_ASSERT_CALL_RE = re.compile(r"(?<!\.)\bassert(?:\.\w+)?\s*\(")
+
+_LITERAL_PAT = (
+    r"(?:true|false|null|undefined|-?\d+(?:\.\d+)?|'[^']*'|\"[^\"]*\"|`\s*`)"
+)
 _TAUTOLOGY_EXPECT_RE = re.compile(
-    r"\bexpect\s*\(\s*(?:true|false|1|0|['\"][^'\"]*['\"])\s*\)\s*\.\s*(?:toBe|toEqual|toStrictEqual)\s*\(\s*(?:true|false|1|0|['\"][^'\"]*['\"])\s*\)"
+    rf"(?<!\.)\bexpect\s*\(\s*{_LITERAL_PAT}\s*\)\s*\.\s*"
+    rf"(?:not\s*\.\s*)?"
+    rf"(?:(?:toBe|toEqual|toStrictEqual)\s*\(\s*{_LITERAL_PAT}\s*\)"
+    rf"|(?:toBeTruthy|toBeFalsy|toBeDefined|toBeNull|toBeUndefined)\s*\(\s*\))"
 )
+
 _EXPORT_DECL_RE = re.compile(
-    r"^\s*export\s+(?:default\s+)?(?:async\s+)?(function|class|interface|type|const)\s+([A-Za-z_$][\w$]*)\s*(\([^)]*\))?",
+    r"^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?"
+    r"(function|class|interface|type|const|let|var|enum)\s+([A-Za-z_$][\w$]*)",
     re.MULTILINE,
 )
+_EXPORT_BRACE_RE = re.compile(r"^\s*export\s+(type\s+)?\{", re.MULTILINE)
+_IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
 _CATCH_HEAD_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{")
 
 
@@ -52,42 +74,54 @@ def is_ts_js_test_file(path: str) -> bool:
     if _TS_TEST_NAME_RE.search(norm):
         return True
     parts = PurePosixPath(norm).parts[:-1]
-    return "__tests__" in parts or "tests" in parts
+    return any(part in _TS_TEST_DIRS for part in parts)
 
 
-def _strip_comments_preserve_lines(source: str) -> tuple[str, list[tuple[int, str]]]:
-    """Return source with comments replaced by spaces and extracted suppression comments."""
+def _mask_comments_and_strings(source: str) -> tuple[str, list[tuple[int, str]]]:
+    """Replace comments and string contents with spaces while preserving line numbers.
+
+    Comments are returned separately with 1-based line numbers for directive
+    scanning. Template literal interpolations (``${...}``) remain unmasked so
+    code embedded inside templates is still analyzed.
+    """
     out: list[str] = []
     comments: list[tuple[int, str]] = []
+    # Each stack entry tracks nested `{` depth inside an active `${...}` expression.
+    template_brace_stack: list[int] = []
+    in_template = False
     i = 0
     n = len(source)
     line = 1
-    in_quote: str | None = None
 
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
 
-        if in_quote is not None:
-            out.append(ch)
+        if in_template:
             if ch == "\\" and i + 1 < n:
-                out.append(nxt)
                 if nxt == "\n":
+                    out.append(" \n")
                     line += 1
+                else:
+                    out.append("  ")
                 i += 2
                 continue
-            if ch == in_quote:
-                in_quote = None
-            elif ch == "\n":
+            if ch == "`":
+                out.append("`")
+                in_template = False
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                out.append("${")
+                template_brace_stack.append(0)
+                in_template = False
+                i += 2
+                continue
+            if ch == "\n":
+                out.append("\n")
                 line += 1
-                if in_quote != "`":
-                    in_quote = None
-            i += 1
-            continue
-
-        if ch in ("'", '"', "`"):
-            in_quote = ch
-            out.append(ch)
+            else:
+                out.append(" ")
             i += 1
             continue
 
@@ -114,6 +148,57 @@ def _strip_comments_preserve_lines(source: str) -> tuple[str, list[tuple[int, st
                 out.append("\n" if c == "\n" else " ")
             continue
 
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                sc = source[i]
+                if sc == "\\" and i + 1 < n:
+                    snxt = source[i + 1]
+                    if snxt == "\n":
+                        out.append(" \n")
+                        line += 1
+                    else:
+                        out.append("  ")
+                    i += 2
+                    continue
+                if sc == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                if sc == "\n":
+                    out.append("\n")
+                    line += 1
+                    i += 1
+                    break
+                out.append(" ")
+                i += 1
+            continue
+
+        if ch == "`":
+            out.append("`")
+            in_template = True
+            i += 1
+            continue
+
+        if ch == "{" and template_brace_stack:
+            template_brace_stack[-1] += 1
+            out.append("{")
+            i += 1
+            continue
+
+        if ch == "}" and template_brace_stack:
+            if template_brace_stack[-1] == 0:
+                template_brace_stack.pop()
+                out.append("}")
+                in_template = True
+            else:
+                template_brace_stack[-1] -= 1
+                out.append("}")
+            i += 1
+            continue
+
         if ch == "\n":
             line += 1
         out.append(ch)
@@ -122,24 +207,41 @@ def _strip_comments_preserve_lines(source: str) -> tuple[str, list[tuple[int, st
     return "".join(out), comments
 
 
-def _count_swallowed_catch_blocks(code_no_comments: str) -> int:
+def _skip_balanced(
+    code: str,
+    start: int,
+    open_ch: str,
+    close_ch: str,
+    *,
+    ignore_arrow: bool = False,
+) -> int:
+    """Return index immediately after the matching ``close_ch``, or ``-1`` if unbalanced."""
+    if start >= len(code) or code[start] != open_ch:
+        return -1
+    depth = 1
+    idx = start + 1
+    n = len(code)
+    while idx < n and depth > 0:
+        c = code[idx]
+        if c == open_ch:
+            depth += 1
+        elif c == close_ch:
+            # Arrow return types (`=>`) inside generic constraints must not close `<...>`.
+            if not (ignore_arrow and idx > 0 and code[idx - 1] == "="):
+                depth -= 1
+        idx += 1
+    return idx if depth == 0 else -1
+
+
+def _count_swallowed_catch_blocks(masked_code: str) -> int:
     """Count ``catch { ... }`` blocks whose body performs no real handling."""
     swallowed = 0
-    for match in _CATCH_HEAD_RE.finditer(code_no_comments):
-        idx = match.end()
-        depth = 1
-        body_start = idx
-        n = len(code_no_comments)
-        while idx < n and depth > 0:
-            c = code_no_comments[idx]
-            if c == "{":
-                depth += 1
-            elif c == "}":
-                depth -= 1
-            idx += 1
-        if depth != 0:
+    for match in _CATCH_HEAD_RE.finditer(masked_code):
+        body_start = match.end()
+        end_idx = _skip_balanced(masked_code, body_start - 1, "{", "}")
+        if end_idx == -1:
             continue
-        body = code_no_comments[body_start : idx - 1].strip()
+        body = masked_code[body_start : end_idx - 1].strip()
         if not body:
             swallowed += 1
             continue
@@ -153,14 +255,58 @@ def _count_swallowed_catch_blocks(code_no_comments: str) -> int:
     return swallowed
 
 
-def _extract_exports(code_no_comments: str) -> dict[str, tuple[str, str]]:
-    """Extract exported top-level declarations as ``name -> (kind, signature)``."""
+def _extract_exports(masked_code: str) -> dict[str, tuple[str, str]]:
+    """Extract exported declarations and re-export lists as ``name -> (kind, signature)``."""
     exports: dict[str, tuple[str, str]] = {}
-    for match in _EXPORT_DECL_RE.finditer(code_no_comments):
+    n = len(masked_code)
+
+    for match in _EXPORT_DECL_RE.finditer(masked_code):
         kind = match.group(1)
         name = match.group(2)
-        params = re.sub(r"\s+", " ", (match.group(3) or "").strip())
-        exports[name] = (kind, params if kind == "function" else kind)
+        if kind != "function":
+            exports[name] = (kind, kind)
+            continue
+
+        idx = match.end()
+        while idx < n and masked_code[idx].isspace():
+            idx += 1
+        if idx < n and masked_code[idx] == "<":
+            after_angles = _skip_balanced(
+                masked_code, idx, "<", ">", ignore_arrow=True
+            )
+            if after_angles != -1:
+                idx = after_angles
+                while idx < n and masked_code[idx].isspace():
+                    idx += 1
+
+        params = ""
+        if idx < n and masked_code[idx] == "(":
+            after_parens = _skip_balanced(masked_code, idx, "(", ")")
+            if after_parens != -1:
+                params = re.sub(r"\s+", " ", masked_code[idx:after_parens].strip())
+
+        exports[name] = (kind, params)
+
+    for match in _EXPORT_BRACE_RE.finditer(masked_code):
+        is_type_block = bool(match.group(1))
+        brace_start = match.end() - 1
+        brace_end = _skip_balanced(masked_code, brace_start, "{", "}")
+        if brace_end == -1:
+            continue
+        inner = masked_code[brace_start + 1 : brace_end - 1]
+        for raw_item in inner.split(","):
+            item = raw_item.strip()
+            if not item:
+                continue
+            item_kind = "type" if is_type_block else "symbol"
+            if item.startswith("type ") or item.startswith("type\t"):
+                item_kind = "type"
+                item = item[4:].strip()
+            alias_parts = re.split(r"\s+as\s+", item, maxsplit=1)
+            exported_name = alias_parts[-1].strip()
+            if _IDENT_RE.match(exported_name):
+                exports.setdefault(exported_name, (item_kind, item_kind))
+
     return exports
 
 
@@ -169,12 +315,14 @@ class _ParsedTsJs:
     suppressions: Counter[str]
     swallowed_catches: int
     skip_calls: int
+    focus_calls: int
+    test_blocks: int
     non_tautological_assertions: int
     exports: dict[str, tuple[str, str]]
 
 
 def _parse_ts_js(source: str) -> _ParsedTsJs:
-    code, comments = _strip_comments_preserve_lines(source)
+    code, comments = _mask_comments_and_strings(source)
     suppressions: Counter[str] = Counter()
     for _line, comment in comments:
         for label, pat in _SUPPRESSION_PATTERNS:
@@ -185,7 +333,11 @@ def _parse_ts_js(source: str) -> _ParsedTsJs:
         suppressions["any type"] += any_count
 
     skip_calls = len(_SKIP_TEST_RE.findall(code))
-    raw_assertions = len(_EXPECT_CALL_RE.findall(code)) + len(_ASSERT_CALL_RE.findall(code))
+    focus_calls = len(_FOCUS_TEST_RE.findall(code))
+    test_blocks = len(_TEST_BLOCK_RE.findall(code))
+    raw_assertions = len(_EXPECT_CALL_RE.findall(code)) + len(
+        _ASSERT_CALL_RE.findall(code)
+    )
     tautologies = len(_TAUTOLOGY_EXPECT_RE.findall(code))
     non_taut = max(0, raw_assertions - tautologies)
 
@@ -193,6 +345,8 @@ def _parse_ts_js(source: str) -> _ParsedTsJs:
         suppressions=suppressions,
         swallowed_catches=_count_swallowed_catch_blocks(code),
         skip_calls=skip_calls,
+        focus_calls=focus_calls,
+        test_blocks=test_blocks,
         non_tautological_assertions=non_taut,
         exports=_extract_exports(code),
     )
@@ -212,6 +366,22 @@ def analyze_ts_js_file_change(
     after = _parse_ts_js(change.after_source or "")
     violations: list[Violation] = []
 
+    if is_test and after.focus_calls > before.focus_calls:
+        violations.append(
+            Violation(
+                rule_id="TEST_WEAKENED",
+                severity="block",
+                file_path=file_path,
+                line=1,
+                symbol=f"{file_path}::<tests>",
+                delta=(
+                    f"focused (.only/fit/fdescribe) tests increased "
+                    f"({before.focus_calls} -> {after.focus_calls})"
+                ),
+                instruction="Remove .only/fit/fdescribe focus locks so all sibling tests execute.",
+            )
+        )
+
     if is_test and change.before_source is not None:
         if after.skip_calls > before.skip_calls:
             violations.append(
@@ -225,7 +395,42 @@ def analyze_ts_js_file_change(
                     instruction="Remove .skip/.todo/xit markers and fix the underlying test failure.",
                 )
             )
-        if after.non_tautological_assertions < before.non_tautological_assertions:
+        blocks_dropped = after.test_blocks < before.test_blocks
+        assertions_dropped = (
+            after.non_tautological_assertions < before.non_tautological_assertions
+        )
+        if blocks_dropped and assertions_dropped:
+            violations.append(
+                Violation(
+                    rule_id="TEST_WEAKENED",
+                    severity="block",
+                    file_path=file_path,
+                    line=1,
+                    symbol=f"{file_path}::<tests>",
+                    delta=(
+                        f"test blocks decreased ({before.test_blocks} -> {after.test_blocks}); "
+                        f"non-tautological assertions decreased "
+                        f"({before.non_tautological_assertions} -> {after.non_tautological_assertions})"
+                    ),
+                    instruction=(
+                        "Restore removed it()/test() blocks and expect/assert checks "
+                        "without tautologies."
+                    ),
+                )
+            )
+        elif blocks_dropped:
+            violations.append(
+                Violation(
+                    rule_id="TEST_WEAKENED",
+                    severity="block",
+                    file_path=file_path,
+                    line=1,
+                    symbol=f"{file_path}::<tests>",
+                    delta=f"test blocks decreased ({before.test_blocks} -> {after.test_blocks})",
+                    instruction="Restore removed it()/test() blocks instead of deleting test cases.",
+                )
+            )
+        elif assertions_dropped:
             violations.append(
                 Violation(
                     rule_id="TEST_WEAKENED",
@@ -258,12 +463,20 @@ def analyze_ts_js_file_change(
         )
 
     added_sup = after.suppressions - before.suppressions
+    if is_test:
+        for exempt in _TEST_EXEMPT_SUPPRESSIONS:
+            added_sup.pop(exempt, None)
+
     if added_sup:
-        summary = ", ".join(f"{k} (+{v})" for k, v in sorted(added_sup.items()) if v > 0)
+        active_sup = {k: v for k, v in added_sup.items() if v > 0}
+        summary = ", ".join(f"{k} (+{v})" for k, v in sorted(active_sup.items()))
+        any_only = set(active_sup.keys()) == {"any type"}
+        # Generic and JSON helpers routinely use `any`; warn in default mode and block in strict.
+        sev = "warn" if (any_only and mode != "strict") else "block"
         violations.append(
             Violation(
                 rule_id="TYPE_EVASION",
-                severity="block",
+                severity=sev,
                 file_path=file_path,
                 line=1,
                 symbol=f"{file_path}::<types>",

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.1 - 2026-12-17
+
+### Changed
+- Consolidated duplicate per-file TypeScript/JavaScript `TEST_WEAKENED` alerts when both test block counts and non-tautological assertions drop in the same file.
+- Downgraded TypeScript `any`-only `TYPE_EVASION` findings (`: any` / `as any` without explicit suppression directives) to `warn` in `default` mode while keeping `block` in `strict` mode and keeping `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, and production `@ts-expect-error` as `block` in both modes.
+- Added a `Known Limits` section and grounded benchmark counts (`28/28` sabotage fixtures, `26/26` legitimate refactors) to `README.md`.
+
+### Added
+- Realistic red-team and daily-workflow regression suite (`tests/test_realistic_agent_shortcuts.py`, 11 tests).
+- Self-contained three-scenario workflow demo (`examples/real_workflow_demo.py`).
+
+## 0.4.0 - 2026-12-17
+
+### Added
+- Self-dogfooding CI workflow (`.github/workflows/astgate.yml`) running `unittest -W error` and `astgate check --mode strict`.
+- 2-hop `__init__.py` re-export chasing and mutated-assertion-scoped variable-lineage tracking in `src/astgate/analysis/linking.py`.
+- `@pytest.mark.parametrize` literal case-count reduction checks (`TEST_WEAKENED`), security/guard decorator removal checks (`GUARD_REMOVED`), broad `contextlib.suppress(...)` checks (`SWALLOWED_EXCEPTION`), and `conftest.py` fixture `SUT_MOCKED` detection.
+- 6 new benchmark fixtures (54 total: 28 sabotage, 26 legitimate refactors) and 24 new unit tests (`test_v04_python_hardening.py`, `test_v04_ts_js_hardening.py`).
+- Python vs. TypeScript/JavaScript language parity table in `README.md`.
+
+### Changed
+- Hardened `src/astgate/parser/ts_js.py` with string/template literal masking, test-file exemption for `@ts-expect-error` and `any`, `it`/`test` block counting, `.only`/`fit`/`fdescribe` focus-lock blocking, expanded tautology matching, `expectTypeOf` support, and balanced generic/re-export parsing (reducing TS/JS `TYPE_EVASION` noise by 60.9% across 146 real commits and lifting live TS/JS sabotage recall from 60% to 100%).
+- Fixed the `pallets/flask` `8b4fd5d` `UNJUSTIFIED_TEST_MUTATION` false positive via assertion-scoped variable lineage.
+
 ## 0.3.0
 
 - Added `UNJUSTIFIED_TEST_MUTATION` rule via on-the-fly AST-hash linking (`src/astgate/analysis/linking.py`), flagging test assertion edits when directly called local production symbols keep an identical normalized AST body hash (with transitive production guardrails and zero lockfiles).

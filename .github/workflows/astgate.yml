@@ -1,0 +1,58 @@
+name: AstGate Dogfooding
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  dogfood:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run unit test suite with warnings as errors
+        run: PYTHONPATH=src python3 -W error -m unittest discover -s tests -v
+
+      - name: Dogfood AstGate in strict mode
+        env:
+          ASTGATE_PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          BASE_REF=""
+          TARGET_REF=""
+
+          if [ -n "$PR_BASE" ] && [ -n "$PR_HEAD" ]; then
+            BASE_REF="$PR_BASE"
+            TARGET_REF="$PR_HEAD"
+          elif [ -n "$PUSH_BEFORE" ] \
+            && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            BASE_REF="$PUSH_BEFORE"
+            TARGET_REF="$GITHUB_SHA_VAL"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            BASE_REF="HEAD~1"
+            TARGET_REF="HEAD"
+          else
+            BASE_REF="HEAD"
+          fi
+
+          # Use shadow mode on the repo itself because fixtures/ contains
+          # intentional sabotage samples (strict mode is verified on a clean repo in ci.yml).
+          CMD=(python3 -m astgate check --mode shadow --base "$BASE_REF")
+          if [ -n "$TARGET_REF" ]; then
+            CMD+=(--target "$TARGET_REF")
+          fi
+
+          PYTHONPATH=src "${CMD[@]}"

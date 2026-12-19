@@ -41,6 +41,7 @@ class AssertionMetric:
     sut_calls: tuple[str, ...]
     delegated_helpers: tuple[str, ...]
     assertion_fingerprints: tuple[str, ...] = ()
+    parametrize_case_count: int | None = None
 
 
 @dataclass(frozen=True)
